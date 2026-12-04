@@ -1,20 +1,23 @@
 # Smart Classroom - Embedded Systems Final Project 2026
 
-Smart classroom that measures indoor and outdoor air, opens/closes the window
-depending on outdoor dust (PM2.5), rain and indoor CO2, and runs the "air
-conditioner" (a 12 V fan in this prototype). An on-device AI learns **when people
-usually press the AC button** and turns the AC on a few minutes earlier
-(pre-cooling). Manual buttons and the dashboard always override automation.
+Smart classroom that measures air quality and room conditions and runs the "air
+conditioner" (a 12 V fan behind a relay in this prototype). In the current
+`GATEWAY_WEB_ONLY=1` build, a trained on-device model switches the fan from
+temperature, humidity and gas (MQ-135 Rs/R0). The gateway's web page can override
+it (auto / on / off) and has a latched emergency stop.
 
 ```
- [Sensor node - outdoor]                [Gateway - indoor]                       [Cloud]
-  PMS5003  PM2.5/PM10                    SCD40 CO2, SHT31, BH1750, PIR            NETPIE (MQTT/TLS)
-  DHT22    temp/RH      --ESP-NOW-->     FreeRTOS tasks, decision logic   --->    shadow + feed (storage)
-  Rain, MQ-2 smoke      <---ACK---       on-device AI (MLP)                       web dashboard
-                                         Fan "AC" (relay GPIO)                    Telegram alerts
-                                         Window servo + limit switches    <---    commands (@msg/cmd)
-                                         Buttons, E-stop, OLED
+ [Sensor node]                          [Gateway]                                [Cloud]
+  DHT22    temp/RH                       Flame sensor (DO interrupt + AO)         NETPIE (MQTT/TLS)
+  MQ-2/MQ-135 gas       --ESP-NOW-->     LDR light (A0)                   --->    shadow + feed (storage)
+  KY-037   sound        <---ACK---       on-device gas-fan model                  Telegram alerts
+                                         Fan "AC" (relay GPIO18)
+                                         web page: fan auto/on/off + E-stop
 ```
+
+PMS5003 and the rain sensor are no longer fitted (`USE_PMS 0`, `USE_RAIN 0` in
+`node/include/config.h`). The SCD40/SHT31/BH1750/PIR, OLED, window servo, limit
+switches and physical buttons are only used with `GATEWAY_WEB_ONLY=0`.
 
 ## Folder layout
 
@@ -48,8 +51,13 @@ usually press the AC button** and turns the AC on a few minutes earlier
    The board serves the page itself on port 80, with no external assets or NETPIE
    keys in the browser. It shows MQ-135 ADC read back from NETPIE Shadow, sensor availability, connection
    and device status, refreshing every 5 seconds. `GET /api/status` returns JSON;
-   unavailable sensor measurements are `null`. The page is read-only. Network
-   client isolation on some hotspots can prevent access between devices.
+   unavailable sensor measurements are `null`. The page controls the fan:
+   `POST /api/fan` with `mode=auto|on|off`, and `POST /api/estop` with
+   `action=stop|reset` (the stop is saved in flash, so a reboot keeps it; reset
+   returns the fan to AI auto). These endpoints have no password: anyone on the
+   same Wi-Fi can use them. The LDR on gateway GPIO35 is shown as relative
+   brightness (`light_raw`, `light_pct`), not lux. Network client isolation on
+   some hotspots can prevent access between devices.
    The default `GATEWAY_WEB_ONLY=1` role receives ESP-NOW and serves HTTP; local
    sensor, OLED, control, AI and actuator tasks are disabled. NETPIE forwarding
    remains enabled. MQ-135 is connected to GPIO34 on the **node**, not the gateway.
@@ -89,17 +97,17 @@ retrain on real logs before the demo.
 
 | Item | Where |
 |---|---|
-| M1 sensors (7 types) | node: PMS5003, DHT22, rain, MQ-2 smoke; gateway: SCD40, SHT31, BH1750, PIR/LD2410 |
-| M2 actuator | window servo, fan (DC motor) - `gateway/src/actuators.cpp` |
+| M1 sensors (5 types fitted) | node: DHT22 (temp/RH), MQ-2/MQ-135 gas, KY-037 sound; gateway: flame, LDR light. PMS5003 and rain removed |
+| M2 actuator | fan (12 V DC motor via relay, GPIO18) - `gateway/src/actuators.cpp`; window servo only with `GATEWAY_WEB_ONLY=0` |
 | M3 node -> gateway | ESP-NOW + ACK - `node/src/main.cpp`, `gateway/src/espnow_link.cpp` |
-| M4 AI closed loop | `gateway/src/ai.cpp` -> `control.cpp` turns AC on when prob >= 0.7 |
+| M4 AI closed loop | gas-fan model (`gateway/include/gas_fan_model.h`) in `web.cpp` switches the relay at prob >= 0.40 |
 | M5 cloud + dashboard | NETPIE shadow/feed - `gateway/src/cloud.cpp`; web dashboard - `dashboard/` |
 | M6 notification | Telegram - `cloud.cpp` `raiseAlert()` |
-| M7 safety | limit switches, 6 s move timeout, E-stop, 12 V only |
+| M7 safety | latched web E-stop (kept across reboots), fan off on stale inputs, relay off at boot, 12 V only |
 | M8 Git | this repo; every member commits their own part |
 | Scalability | `node_id` in every packet, up to 6 nodes, simulated nodes env |
 | E1 RTOS | 7 tasks, queues, mutex, task notifications - `gateway/include/app.h` |
-| E2 ISR | buttons, presence, limit switches - `gateway/src/inputs.cpp` |
+| E2 ISR | flame sensor DO edge interrupt - `gateway/src/flame.cpp` (buttons/limit switches in `inputs.cpp` with `GATEWAY_WEB_ONLY=0`) |
 | E4 reliable comm | ACK/retry + node backlog + gateway LittleFS buffer |
 | E5 security | MQTT over TLS + credentials, secrets git-ignored |
 | E6 OTA | ArduinoOTA, `gateway_ota` env |

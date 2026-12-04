@@ -17,6 +17,7 @@
 #define PIN_PMS_RX 16      // ESP32 RX2 <- PMS5003 TX
 #define PIN_PMS_TX 17      // ESP32 TX2 -> PMS5003 RX
 #define PIN_SMOKE_AO 34    // MQ-2 analog out through 10k/20k divider (5 V -> 3.3 V)
+#define PIN_SOUND_AO 36    // KY-037 AO on VP (ADC1), sensor powered from 3V3
 #define PIN_RAIN_AO 35     // rain module analog out (ADC1 only: ADC2 is blocked by radio)
 #define PIN_LED 2          // on-board LED: blinks on every ACK
 
@@ -27,10 +28,17 @@
 #define FAILS_BEFORE_HOP 2     // failed packets before trying the next Wi-Fi channel
 
 // ---- Sensors ----
+#define SOUND_WINDOW_MS 50   // sample the mic this long; peak-to-peak = loudness
 #define RAIN_WET_THRESHOLD 2500 // ADC below this = raining (calibrate with water)
+#ifndef USE_RAIN
+#define USE_RAIN 0              // rain module not fitted: skip GPIO35, send rain as unknown (no SF_RAIN)
+#endif
+#ifndef USE_PMS
+#define USE_PMS 0               // PMS5003 not fitted: skip UART, send PM as unknown (no SF_PMS)
+#endif
 #define PMS_STALE_MS 30000      // PMS frame older than this = sensor fault
 #define SMOKE_WARMUP_MS 60000   // MQ-2 heater needs time before readings are valid
 #define SMOKE_THRESHOLD 1800    // ADC above this = smoke (calibrate: clean air vs. incense)
 
 // ---- Node-side buffer (packets kept while gateway is unreachable) ----
-#define BACKLOG_SIZE 30
+#define BACKLOG_SIZE 100       // ~3 min of readings at 2 s if the gateway is unreachable

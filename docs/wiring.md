@@ -3,24 +3,40 @@
 All boards: ESP32 DevKit v1 (30/38-pin). Sensors run on 3.3 V unless noted.
 Fan and servo use their own supply; **connect all grounds together**.
 
-## Sensor node (outdoor)
+## Sensor node
 
 | Part | Part pin | ESP32 pin | Note |
 |---|---|---|---|
-| PMS5003 | VCC | 5V (VIN) | needs 5 V for the fan inside |
-| | GND | GND | |
-| | TX | GPIO16 (RX2) | 3.3 V logic, direct |
-| | RX | GPIO17 (TX2) | |
 | DHT22 | VCC / GND | 3V3 / GND | use a 3.3 V compatible module |
 | | DATA | GPIO18 | bare sensor needs a 4.7–10 kΩ pull-up from DATA to 3V3 |
-| Rain module | VCC / GND | 3V3 / GND | |
-| | AO | GPIO35 | ADC1 (ADC2 does not work with radio on) |
-| MQ-2 smoke | VCC / GND | 5V (VIN) / GND | heater needs 5 V, warm-up ~1 min |
+| KY-037 sound | VCC / GND | 3V3 / GND | |
+| | AO | GPIO36 (VP) | ADC1 |
+| MQ-2 / MQ-135 gas | VCC / GND | 5V (VIN) / GND | heater needs 5 V, warm-up ~1 min |
 | | AO | GPIO34 **via divider** | AO -> 10 k -> GPIO34 -> 20 k -> GND (5 V -> 3.3 V max). **Never connect AO directly** |
 
-Box: waterproof, sensor holes facing down; rain plate outside the box.
+PMS5003 (GPIO16/17) and the rain module (GPIO35) are not fitted: `USE_PMS 0` and
+`USE_RAIN 0` in `node/include/config.h`. Set them to 1 if the parts come back.
 
-## Gateway (indoor)
+## Gateway - used now (`GATEWAY_WEB_ONLY=1`)
+
+| Part | Part pin | ESP32 pin | Note |
+|---|---|---|---|
+| Fan relay module | IN | GPIO18 | default input is active-low |
+| Fan relay module | VCC / GND | 5V (VIN) / GND | do not power the relay coil from an ESP32 GPIO |
+| Relay contacts | COM / NO | in series with fan + | 12 V + to COM, NO to fan +, fan - to supply -; NC unused |
+| Flame sensor | VCC / GND | 3V3 / GND | |
+| | DO | GPIO27 | interrupt, LOW = flame |
+| | AO | GPIO39 (VN) | ADC1, lower = stronger IR |
+| LDR light module | VCC / GND | **3V3** / GND | never 5 V: A0 would exceed the ADC input |
+| | A0 | GPIO35 | ADC1; D0 not used |
+
+The emergency stop and fan on/off/auto buttons are on the gateway web page. No
+physical button is needed (`GATEWAY_HW_ESTOP 0`); set it to 1 to also read a
+button on GPIO25.
+
+## Gateway - only with `GATEWAY_WEB_ONLY=0`
+
+GPIO27 is shared by the presence sensor and the flame DO: move one of them first.
 
 | Part | Part pin | ESP32 pin | Note |
 |---|---|---|---|
@@ -36,9 +52,6 @@ Box: waterproof, sensor holes facing down; rain plate outside the box.
 | Limit switch OPEN | COM / NO | GPIO26 / GND | pressed when window fully open |
 | Limit switch CLOSED | COM / NO | GPIO14 / GND | pressed when window fully closed |
 | Servo MG996R | signal | GPIO19 | power from 5 V buck, **not** from the ESP32 |
-| Fan relay module | IN | GPIO18 | use a 3.3 V logic-compatible module; default input is active-low |
-| Fan relay module | VCC / GND | supply per module / common GND | do not power the relay coil from an ESP32 GPIO |
-| Relay contacts | COM / NO | in series with fan supply | use a contact rating above the fan's startup current |
 
 ## Power
 

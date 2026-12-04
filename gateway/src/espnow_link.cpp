@@ -100,8 +100,9 @@ void nodeTask(void *) {
     n->received++;
     n->simulated = p.sensor_flags & SF_SIMULATED;
     if (!n->simulated && strcmp(n->id, MQ135_NODE_ID) == 0)
-      Serial.printf("[espnow] MQ135 node=%s seq=%lu raw=%u %s\n", n->id,
+      Serial.printf("[espnow] MQ135 node=%s seq=%lu raw=%u %s sound=%u temp=%s\n", n->id,
                     (unsigned long)p.seq, p.smoke_raw,
-                    (p.sensor_flags & SF_SMOKE) ? "ready" : "warming-up");
+                    (p.sensor_flags & SF_SMOKE) ? "ready" : "warming-up",
+                    p.sound_raw, (p.sensor_flags & SF_SHT) ? String(p.temp_c, 1).c_str() : "-");
   }
 }

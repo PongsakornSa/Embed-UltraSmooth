@@ -162,6 +162,19 @@ static void fillHeader(SensorPacket &p, const char *id, int slot) {
   p.uptime_ms = millis();
 }
 
+// KY-037: the AO pin sits near mid-scale and swings with sound, so loudness is
+// the peak-to-peak ADC range over a short window (not a single sample).
+static uint16_t readSoundP2P() {
+  uint16_t lo = 4095, hi = 0;
+  uint32_t start = millis();
+  while (millis() - start < SOUND_WINDOW_MS) {
+    uint16_t v = analogRead(PIN_SOUND_AO);
+    if (v < lo) lo = v;
+    if (v > hi) hi = v;
+  }
+  return hi >= lo ? hi - lo : 0;
+}
+
 #if MOCK_SENSORS
 // Mock mode (env node_out01_mock): no sensors needed, values keep changing so the
 // whole path node -> gateway -> cloud -> dashboard can be shown. Sent as the real
@@ -183,7 +196,8 @@ static SensorPacket readMockNode() {
   uint32_t sum = 0;
   for (int i = 0; i < 8; i++) sum += analogRead(PIN_SMOKE_AO);
   p.smoke_raw = sum / 8;
-  p.sensor_flags = SF_PMS | SF_SHT | SF_RAIN;
+  p.sound_raw = readSoundP2P(); // KY-037 is real too
+  p.sensor_flags = SF_PMS | SF_SHT | SF_RAIN | SF_SOUND;
   if (millis() > SMOKE_WARMUP_MS) {
     p.smoky = p.smoke_raw > SMOKE_THRESHOLD;
     p.sensor_flags |= SF_SMOKE;
@@ -216,11 +230,12 @@ static SensorPacket readRealNode() {
   p.rain_raw = 3900;
   p.raining = 0;
   p.smoky = 0;
-  p.sensor_flags = SF_SHT | SF_DHT_SIMULATED | SF_GAS_SIMULATED | SF_SMOKE | SF_RAIN;
+  p.sound_raw = readSoundP2P();
+  p.sensor_flags = SF_SHT | SF_DHT_SIMULATED | SF_GAS_SIMULATED | SF_SMOKE | SF_RAIN | SF_SOUND;
   return p;
 #else
 
-  if (millis() - pms.lastFrameMs() < PMS_STALE_MS && pms.lastFrameMs() != 0) {
+  if (USE_PMS && millis() - pms.lastFrameMs() < PMS_STALE_MS && pms.lastFrameMs() != 0) {
     p.pm25 = pms.pm25();
     p.pm10 = pms.pm10();
     p.sensor_flags |= SF_PMS;
@@ -238,9 +253,14 @@ static SensorPacket readRealNode() {
     p.temp_c = p.rh = NAN;
   }
 
-  p.rain_raw = analogRead(PIN_RAIN_AO);
-  p.raining = p.rain_raw < RAIN_WET_THRESHOLD;
-  p.sensor_flags |= SF_RAIN;
+  if (USE_RAIN) {
+    p.rain_raw = analogRead(PIN_RAIN_AO);
+    p.raining = p.rain_raw < RAIN_WET_THRESHOLD;
+    p.sensor_flags |= SF_RAIN;
+  } else {
+    p.rain_raw = 0;
+    p.raining = 0; // not fitted: never claim rain
+  }
 
   // MQ-2: average 8 samples to smooth ADC noise
   uint32_t sum = 0;
@@ -252,6 +272,9 @@ static SensorPacket readRealNode() {
     p.smoky = p.smoke_raw > SMOKE_THRESHOLD;
     p.sensor_flags |= SF_SMOKE;
   }
+
+  p.sound_raw = readSoundP2P();
+  p.sensor_flags |= SF_SOUND;
   return p;
 #endif
 }
@@ -271,7 +294,8 @@ static SensorPacket readSimNode(int slot) {
   p.raining = 0;
   p.smoke_raw = 400 + random(0, 50);
   p.smoky = 0;
-  p.sensor_flags = SF_PMS | SF_SHT | SF_RAIN | SF_SMOKE | SF_SIMULATED;
+  p.sound_raw = 40 + random(0, 30);
+  p.sensor_flags = SF_PMS | SF_SHT | SF_RAIN | SF_SMOKE | SF_SOUND | SF_SIMULATED;
   return p;
 }
 
@@ -303,6 +327,8 @@ static void printReading(const SensorPacket &p) {
   // PMS5003 (UART)
   if (p.sensor_flags & SF_PMS) {
     Serial.printf("  PMS5003 %sOK      PM2.5=%.0f  PM10=%.0f ug/m3\n", mockTag, p.pm25, p.pm10);
+  } else if (!USE_PMS) {
+    // not fitted (USE_PMS 0): no log line
   } else if (pms.lastFrameMs() == 0) {
     Serial.printf("  PMS5003 MISSING no frame ever (check TX->GPIO%d, 5V, GND)\n", PIN_PMS_RX);
   } else {
@@ -317,8 +343,8 @@ static void printReading(const SensorPacket &p) {
     Serial.printf("  DHT22   MISSING/no checksum (check DATA=GPIO%d, 3V3, GND, pull-up)\n", PIN_DHT);
   }
 
-  // Rain (analog, lower = wetter)
-  Serial.printf("  Rain    %sraw=%4u  pin=%.2fV  -> %s (wet below %d)\n", mockTag, p.rain_raw,
+  // Rain (analog, lower = wetter); no line when not fitted (USE_RAIN 0)
+  if (p.sensor_flags & SF_RAIN) Serial.printf("  Rain    %sraw=%4u  pin=%.2fV  -> %s (wet below %d)\n", mockTag, p.rain_raw,
                 adcVolts(p.rain_raw), p.raining ? "WET" : "dry", RAIN_WET_THRESHOLD);
 
   // MQ-2 (analog via 10k/20k divider, higher = more smoke)
@@ -338,6 +364,14 @@ static void printReading(const SensorPacket &p) {
     Serial.printf("          !! ~0V at GPIO%d: MQ-2 not powered (VCC->5V) or AO/divider wire loose\n", PIN_SMOKE_AO);
   } else if (p.smoke_raw > 4080) {
     Serial.printf("          !! ADC saturated: AO wired directly? use AO->10k->GPIO%d->20k->GND\n", PIN_SMOKE_AO);
+  }
+
+  // KY-037 (analog, peak-to-peak over SOUND_WINDOW_MS, higher = louder)
+  Serial.printf("  KY-037  p2p=%4u  (GPIO%d, %d ms window)\n", p.sound_raw, PIN_SOUND_AO, SOUND_WINDOW_MS);
+  if (p.sound_raw == 0) {
+    uint16_t level = analogRead(PIN_SOUND_AO);
+    if (level < 20)        Serial.printf("          !! ~0V at GPIO%d: KY-037 not powered or AO loose\n", PIN_SOUND_AO);
+    else if (level > 4080) Serial.printf("          !! ADC saturated at GPIO%d: turn the KY-037 pot\n", PIN_SOUND_AO);
   }
 }
 
@@ -359,7 +393,9 @@ void setup() {
   pinMode(PIN_LED, OUTPUT);
   dht22.begin();
   Serial.printf("[node] DHT22 DATA on GPIO%d\n", PIN_DHT);
-  pms.begin(Serial2, PIN_PMS_RX, PIN_PMS_TX);
+  if (USE_PMS) pms.begin(Serial2, PIN_PMS_RX, PIN_PMS_TX);
+  else Serial.println("[node] PMS5003 disabled (USE_PMS 0)");
+  if (!USE_RAIN) Serial.println("[node] rain sensor disabled (USE_RAIN 0)");
   analogReadResolution(12);
   randomSeed(esp_random());
 
@@ -401,7 +437,7 @@ void setup() {
 
 void loop() {
   if (wifiConnected) ArduinoOTA.handle();
-  pms.poll(); // keep parsing PMS5003 frames between sends
+  if (USE_PMS) pms.poll(); // keep parsing PMS5003 frames between sends
 
   static uint32_t lastSend = 0, lastStats = 0;
   if (millis() - lastSend >= SEND_INTERVAL_MS) {

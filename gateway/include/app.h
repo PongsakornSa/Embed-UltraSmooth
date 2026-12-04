@@ -100,8 +100,17 @@ struct Stats {
   uint32_t bootCount = 0;
 };
 
+struct FlameState {
+  uint16_t raw = 0;        // AO ADC 0..4095, lower = stronger IR
+  bool detected = false;   // debounced DO
+  bool valid = false;      // task has sampled at least once
+  uint32_t events = 0;     // flame-detected edges since boot
+  uint32_t lastChangeMs = 0;
+};
+
 struct Shared {
   NodeState nodes[MAX_NODES];
+  FlameState flame;
   int nodeCount = 0;
   IndoorState in;
   ActState act;
@@ -140,6 +149,7 @@ void fanBegin();
 void sensorsBegin();     void sensorTask(void *);
 void espnowBegin();      void nodeTask(void *);
 void controlTask(void *);
+void flameBegin();       void flameTask(void *); // E2: DO edge ISR -> task notify
 void aiTask(void *);
 void cloudTask(void *);
 void displayBegin();     void displayUpdate();

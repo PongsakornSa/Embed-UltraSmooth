@@ -101,6 +101,12 @@ static String buildSnapshot() {
   d["mq135_rh"] = nullptr;
   d["mq135_pm25"] = nullptr;
   d["mq135_pm10"] = nullptr;
+  d["sound_raw"] = nullptr;
+  if (g.flame.valid) {
+    d["flame_raw"] = g.flame.raw;
+    d["flame_detected"] = g.flame.detected ? 1 : 0;
+    d["flame_events"] = g.flame.events;
+  }
   const NodeState *mq = mq135Node();
   if (mq) {
     uint32_t ageMs = millis() - mq->lastSeenMs;
@@ -120,6 +126,7 @@ static String buildSnapshot() {
         }
         if (isfinite(mq->last.rh)) d["mq135_rh"] = mq->last.rh;
       }
+      if (mq->last.sensor_flags & SF_SOUND) d["sound_raw"] = mq->last.sound_raw;
       if (mq->last.sensor_flags & SF_PMS) {
         if (isfinite(mq->last.pm25)) d["mq135_pm25"] = mq->last.pm25;
         if (isfinite(mq->last.pm10)) d["mq135_pm10"] = mq->last.pm10;
@@ -135,8 +142,10 @@ static String buildSnapshot() {
       d["out_temp"] = serialized(String(p.temp_c, 2));
       d["out_rh"] = serialized(String(p.rh, 1));
     }
-    d["raining"] = p.raining;
-    d["rain_raw"] = p.rain_raw;
+    if (p.sensor_flags & SF_RAIN) {
+      d["raining"] = p.raining;
+      d["rain_raw"] = p.rain_raw;
+    }
     if (p.sensor_flags & SF_SMOKE) {
       d["out_smoke"] = p.smoke_raw;
       d["smoky"] = p.smoky;

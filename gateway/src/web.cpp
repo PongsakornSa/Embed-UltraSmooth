@@ -29,6 +29,55 @@ static bool gasFanOutputOn = false;
 static uint32_t gasFanLastSwitchMs = 0;
 static uint8_t gasFanCandidateCount = 0;
 static bool gasFanCandidateOn = false;
+// Fan commands from the web page. AUTO = trained model decides; ON/OFF = manual.
+// The emergency stop is latched and kept in flash so a reboot cannot release it.
+enum class FanMode : uint8_t { AUTO, ON, OFF };
+static FanMode fanMode = FanMode::AUTO;
+static bool webEstop = false;
+static bool controlStateLoaded = false;
+static uint16_t lightRaw = 0;      // LDR A0, touched only by the loop task
+static bool lightSampled = false;
+
+static const char *fanModeName(FanMode mode) {
+  return mode == FanMode::ON ? "on" : mode == FanMode::OFF ? "off" : "auto";
+}
+
+static void loadControlState() {
+  if (controlStateLoaded) return;
+  Preferences prefs;
+  bool estop = false;
+  if (prefs.begin("fanctl", true)) {
+    estop = prefs.getBool("estop", false);
+    prefs.end();
+  }
+  Lock l;
+  webEstop = estop;
+  controlStateLoaded = true;
+}
+
+static void saveEstop(bool estop) {
+  Preferences prefs;
+  if (prefs.begin("fanctl", false)) {
+    prefs.putBool("estop", estop);
+    prefs.end();
+  }
+}
+
+// Call with gMutex held: the relay and gasFanOutputOn always change together.
+static void driveFanLocked(bool on, uint32_t nowMs) {
+  if (on == gasFanOutputOn) return;
+  fanSet(on ? 100 : 0);
+  gasFanOutputOn = on;
+  gasFanLastSwitchMs = nowMs;
+}
+
+static bool hardwareEstop() {
+#if GATEWAY_HW_ESTOP
+  return digitalRead(PIN_BTN_ESTOP) == LOW;
+#else
+  return false;
+#endif
+}
 static constexpr double MQ135_SENSOR_SUPPLY_V = 5.0;
 static constexpr double MQ135_ADC_VREF = 3.3;
 static constexpr double MQ135_ADC_DIVIDER_GAIN = 1.5; // 10k/20k divider documented on Node
@@ -92,16 +141,21 @@ static void updateGasFanOutput() {
   const uint32_t nowMs = millis();
   if (nowMs - lastEvaluationMs < 2000) return;
   lastEvaluationMs = nowMs;
-  float temperature, humidity, gasRsR0;
-  const bool emergencyStop = digitalRead(PIN_BTN_ESTOP) == LOW;
-  const bool inputsOk = !emergencyStop && readGasFanInputs(temperature, humidity, gasRsR0);
-  if (!inputsOk) {
-    if (gasFanOutputOn) {
-      fanSet(0);
-      Lock l;
-      gasFanOutputOn = false;
-      gasFanLastSwitchMs = nowMs;
+  const bool hwStop = hardwareEstop();
+  {
+    Lock l;
+    if (hwStop || webEstop || fanMode != FanMode::AUTO) {
+      // Manual mode or emergency stop: the model is bypassed.
+      driveFanLocked(!hwStop && !webEstop && fanMode == FanMode::ON, nowMs);
+      gasFanCandidateCount = 0;
+      return;
     }
+  }
+  float temperature, humidity, gasRsR0;
+  const bool inputsOk = readGasFanInputs(temperature, humidity, gasRsR0);
+  if (!inputsOk) {
+    Lock l;
+    if (fanMode == FanMode::AUTO) driveFanLocked(false, nowMs); // fail-safe off on stale inputs
     gasFanCandidateCount = 0;
     return;
   }
@@ -118,10 +172,10 @@ static void updateGasFanOutput() {
   }
   if (gasFanCandidateCount < 3) ++gasFanCandidateCount;
   if (gasFanCandidateCount >= 3 && nowMs - gasFanLastSwitchMs >= 30000) {
-    fanSet(shouldOpen ? 100 : 0);
     Lock l;
-    gasFanOutputOn = shouldOpen;
-    gasFanLastSwitchMs = nowMs;
+    // A web command may have arrived while the model was running.
+    if (fanMode != FanMode::AUTO || webEstop) return;
+    driveFanLocked(shouldOpen, nowMs);
     gasFanCandidateCount = 0;
     Serial.printf("[gas-fan] %s p=%.3f temp=%.2f rh=%.1f rs/r0=%.3f\n",
                   shouldOpen ? "ON" : "OFF", probability, temperature, humidity, gasRsR0);
@@ -391,6 +445,7 @@ void webHistoryRefresh() {
 }
 
 void webDataTask(void *) {
+  loadControlState(); // restore a latched E-stop before the fan is ever evaluated
   for (;;) {
     webCloudRefresh();
 #if GATEWAY_GAS_FAN_CONTROL
@@ -464,12 +519,89 @@ static void historyResponse() {
   else server.send(200, "application/json; charset=utf-8", body);
 }
 
+static void sendControlState(int code) {
+  JsonDocument d;
+  {
+    Lock l;
+    d["ok"] = code == 200;
+    d["fan_mode"] = fanModeName(fanMode);
+    d["fan_on"] = gasFanOutputOn;
+    d["estop"] = webEstop || hardwareEstop();
+  }
+  if (code != 200) d["error"] = "ปลดหยุดฉุกเฉินก่อนสั่งเปิดพัดลม";
+  String body;
+  serializeJson(d, body);
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(code, "application/json; charset=utf-8", body);
+}
+
+// POST /api/fan  mode=auto|on|off
+static void fanCommandResponse() {
+  const String mode = server.arg("mode");
+  FanMode next;
+  if (mode == "auto") next = FanMode::AUTO;
+  else if (mode == "on") next = FanMode::ON;
+  else if (mode == "off") next = FanMode::OFF;
+  else {
+    server.send(400, "application/json", "{\"error\":\"mode must be auto, on or off\"}");
+    return;
+  }
+  loadControlState();
+  const bool hwStop = hardwareEstop();
+  bool refused = false;
+  {
+    Lock l;
+    refused = (webEstop || hwStop) && next == FanMode::ON;
+    if (!refused) {
+      fanMode = next;
+      // Manual commands act at once; AUTO keeps the output until the model decides.
+      if (next != FanMode::AUTO) driveFanLocked(next == FanMode::ON && !webEstop && !hwStop, millis());
+      gasFanCandidateCount = 0;
+    }
+  }
+  Serial.printf("[web] fan command %s%s\n", mode.c_str(), refused ? " refused (E-stop)" : "");
+  sendControlState(refused ? 409 : 200);
+}
+
+// POST /api/estop  action=stop|reset
+static void estopCommandResponse() {
+  const String action = server.arg("action");
+  if (action != "stop" && action != "reset") {
+    server.send(400, "application/json", "{\"error\":\"action must be stop or reset\"}");
+    return;
+  }
+  loadControlState();
+  const bool stop = action == "stop";
+  {
+    Lock l;
+    webEstop = stop;
+    if (stop) driveFanLocked(false, millis());
+    else fanMode = FanMode::AUTO; // never resume a manual ON after a stop
+    gasFanCandidateCount = 0;
+  }
+  saveEstop(stop);
+  Serial.printf("[web] emergency stop %s\n", stop ? "PRESSED: fan off" : "released: back to AI auto");
+  raiseAlert(stop ? "estop" : "estop_reset", stop ? "EMERGENCY STOP pressed on web: fan off" : "Emergency stop released on web");
+  sendControlState(200);
+}
+
+static void sampleLight() {
+  static uint32_t lastMs = 0;
+  if (lightSampled && millis() - lastMs < 1000) return;
+  lastMs = millis();
+  uint32_t sum = 0;
+  for (int i = 0; i < 8; ++i) sum += analogRead(PIN_LIGHT_AO);
+  lightRaw = sum / 8;
+  lightSampled = true;
+}
+
 static void statusResponse() {
   String cached;
   bool netpieOk, cloudOk;
   int status;
   bool r0Ready;
-  bool fanOutputOn;
+  bool fanOutputOn, estopOn;
+  FanMode modeNow;
   double r0Factor;
   uint16_t r0Raw;
   uint32_t fetchedAt, published, failed, buffered;
@@ -486,6 +618,8 @@ static void statusResponse() {
     buffered = g.stats.buffered;
     r0Ready = mq135R0Ready;
     fanOutputOn = gasFanOutputOn;
+    estopOn = webEstop;
+    modeNow = fanMode;
     r0Factor = mq135R0Factor;
     r0Raw = mq135R0Raw;
     for (size_t i = 0; i < WEB_METRIC_COUNT; ++i) latestValues[i] = latestFeedValues[i];
@@ -516,6 +650,17 @@ static void statusResponse() {
   d["gas_fan_should_open"] = nullptr;
   d["gas_fan_threshold"] = GAS_FAN_THRESHOLD;
   d["gas_fan_output_on"] = fanOutputOn;
+  d["fan_mode"] = fanModeName(modeNow);
+  d["estop"] = estopOn || hardwareEstop();
+  d["estop_hw"] = GATEWAY_HW_ESTOP != 0;
+  d["light_raw"] = nullptr;
+  d["light_pct"] = nullptr;
+  if (lightSampled) {
+    // Relative brightness only: an LDR module is not calibrated in lux.
+    const uint32_t pct = (uint32_t)lightRaw * 100 / 4095;
+    d["light_raw"] = lightRaw;
+    d["light_pct"] = LIGHT_INVERT ? 100 - pct : pct;
+  }
   d["pm25"] = nullptr;
   d["pm10"] = nullptr;
   uint32_t ts = shadow["ts"] | 0U;
@@ -665,11 +810,14 @@ void webPoll() {
     });
     server.on("/api/status", HTTP_GET, statusResponse);
     server.on("/api/calibrate/mq135", HTTP_POST, calibrateMQ135Response);
+    server.on("/api/fan", HTTP_POST, fanCommandResponse);
+    server.on("/api/estop", HTTP_POST, estopCommandResponse);
     server.on("/api/history", HTTP_GET, historyResponse);
     server.onNotFound([] { server.send(404, "text/plain", "Not found"); });
     server.begin();
     started = true;
     Serial.printf("[web] http://%s/ (port 80), data source=NETPIE\n", WiFi.localIP().toString().c_str());
   }
+  sampleLight();
   server.handleClient();
 }

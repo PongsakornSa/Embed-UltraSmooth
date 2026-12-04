@@ -19,6 +19,7 @@
 #define PIN_BTN_AC 32         // manual AC (fan) toggle, to GND, internal pull-up
 #define PIN_BTN_WINDOW 33     // manual window toggle, to GND
 #define PIN_BTN_ESTOP 25      // emergency stop, to GND
+#define GATEWAY_HW_ESTOP 0    // 0 = E-stop lives on the web page only; 1 = also read PIN_BTN_ESTOP
 #define PIN_LIMIT_OPEN 26     // window fully-open limit switch, to GND
 #define PIN_LIMIT_CLOSED 14   // window fully-closed limit switch, to GND
 #define PIN_FAN_RELAY 18      // relay module IN for the fan
@@ -26,6 +27,16 @@
 #define FAN_RELAY_ACTIVE_LOW 1 // common relay-module polarity; set 0 for active-high modules
 #define PIN_SERVO 19          // window servo signal
 #define PIN_LED_STATUS 2      // on-board LED: solid = cloud OK, blink = offline
+// Flame sensor module (3V3). DO shares GPIO27 with PIN_PRESENCE, which is only
+// used when GATEWAY_WEB_ONLY is 0 - pick another pin before re-enabling that mode.
+#define PIN_FLAME_DO 27       // digital out -> GPIO interrupt (E2), LOW = flame
+#define PIN_FLAME_AO 39       // analog out on VN (ADC1), lower = stronger IR
+#define FLAME_DO_ACTIVE_LOW 1
+// LDR light module (VCC from 3V3, never 5V). D0 is not used.
+#define PIN_LIGHT_AO 35       // A0 -> ADC1 (ADC2 is blocked while Wi-Fi runs)
+#define LIGHT_INVERT 1        // most LDR modules: brighter light = lower voltage
+#define FLAME_PERIOD_MS 1000  // AO sampled at least this often even without an edge
+#define FLAME_DEBOUNCE_MS 50
 
 // ---- LEDC (PWM) channels: different timers so frequencies do not clash ----
 #define LEDC_CH_SERVO 0       // timer 0, 50 Hz

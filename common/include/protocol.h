@@ -6,7 +6,7 @@
 #pragma once
 #include <stdint.h>
 
-#define PROTO_VERSION 2 // v2: added smoke_raw
+#define PROTO_VERSION 3 // v2: added smoke_raw, v3: added sound_raw
 #define NODE_ID_LEN 8 // e.g. "out-01", null-terminated
 
 enum MsgType : uint8_t {
@@ -20,6 +20,7 @@ enum SensorFlag : uint8_t {
   SF_SHT = 1 << 1,
   SF_RAIN = 1 << 2,
   SF_SMOKE = 1 << 3, // MQ-2 warmed up and reading
+  SF_SOUND = 1 << 4, // KY-037 sound level measured
   SF_GAS_SIMULATED = 1 << 5, // generated gas ADC value; not valid for control
   SF_DHT_SIMULATED = 1 << 6, // temp/RH are generated because DHT read failed
   SF_SIMULATED = 1 << 7, // packet produced by a simulated node
@@ -42,6 +43,7 @@ struct SensorPacket {
   uint8_t raining;         // 1 if rain detected
   uint16_t smoke_raw;      // MQ-2 ADC 0..4095 (higher = more smoke/gas)
   uint8_t smoky;           // 1 if smoke above threshold
+  uint16_t sound_raw;      // KY-037 peak-to-peak ADC over SOUND_WINDOW_MS (louder = higher)
 };
 
 struct AckPacket {
