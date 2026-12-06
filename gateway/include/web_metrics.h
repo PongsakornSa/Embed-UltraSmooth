@@ -8,7 +8,7 @@ static const WebMetric WEB_METRICS[] = {
   {"mq135", "mq135_raw", 0, 4095},
   {"temperature", "temperature_c", -50, 150},
   {"humidity", "mq135_rh", 0, 100},
-  {"light", "light_lux", 0, 1000000},
+  {"light", "light_pct", 0, 100}, // LDR relative brightness, not lux
   {"sound", "sound_raw", 0, 4095},
   {"flame", "flame_raw", 0, 4095},
 };

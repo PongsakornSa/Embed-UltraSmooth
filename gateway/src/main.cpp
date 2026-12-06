@@ -9,7 +9,7 @@
 #include "app.h"
 
 Shared g;
-SemaphoreHandle_t gMutex;
+SemaphoreHandle_t gMutex, gTlsMutex;
 QueueHandle_t qEvents, qIsr, qPackets, qAlerts;
 TaskHandle_t hWindowTask;
 
@@ -31,6 +31,7 @@ void setup() {
 #endif
 
   gMutex = xSemaphoreCreateMutex();
+  gTlsMutex = xSemaphoreCreateMutex();
   qEvents = xQueueCreate(16, sizeof(Event));
   qIsr = xQueueCreate(16, sizeof(uint8_t));
   qPackets = xQueueCreate(16, sizeof(SensorPacket) + 6);

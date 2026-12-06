@@ -75,6 +75,18 @@ const NodeState *mq135Node() {
   return nullptr;
 }
 
+const NodeState *soundNode() {
+  const NodeState *best = nullptr;
+  for (int i = 0; i < g.nodeCount; ++i) {
+    const NodeState &n = g.nodes[i];
+    if (!n.received || n.simulated || !(n.last.sensor_flags & SF_SOUND)) continue;
+    if (millis() - n.lastSeenMs > NODE_OFFLINE_MS) continue;
+    if (strcmp(n.id, SOUND_NODE_ID) == 0) return &n;
+    if (!best || n.lastSeenMs > best->lastSeenMs) best = &n;
+  }
+  return best;
+}
+
 void nodeTask(void *) {
   RxPacket rx;
   for (;;) {

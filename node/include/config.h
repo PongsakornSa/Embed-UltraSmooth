@@ -21,6 +21,12 @@
 #define PIN_RAIN_AO 35     // rain module analog out (ADC1 only: ADC2 is blocked by radio)
 #define PIN_LED 2          // on-board LED: blinks on every ACK
 
+// Wi-Fi/ESP-NOW transmit power. 8.5 dBm reaches a gateway in the same room and
+// draws much smaller current peaks than the 19.5 dBm default.
+#ifndef NODE_TX_POWER
+#define NODE_TX_POWER WIFI_POWER_8_5dBm
+#endif
+
 // ---- Timing ----
 #define SEND_INTERVAL_MS 2000  // one reading every 2 s
 #define ACK_TIMEOUT_MS 150     // wait this long for the gateway ACK
@@ -36,7 +42,18 @@
 #ifndef USE_PMS
 #define USE_PMS 0               // PMS5003 not fitted: skip UART, send PM as unknown (no SF_PMS)
 #endif
-#define PMS_STALE_MS 30000      // PMS frame older than this = sensor fault
+// Which sensors this board carries (set per env in platformio.ini).
+// out-01: DHT22 + MQ gas. out-02: KY-037 sound.
+#ifndef HAS_DHT
+#define HAS_DHT 1
+#endif
+#ifndef HAS_MQ
+#define HAS_MQ 1
+#endif
+#ifndef HAS_SOUND
+#define HAS_SOUND 1
+#endif
+#define PMS_STALE_MS 30000     // PMS frame older than this = sensor fault
 #define SMOKE_WARMUP_MS 60000   // MQ-2 heater needs time before readings are valid
 #define SMOKE_THRESHOLD 1800    // ADC above this = smoke (calibrate: clean air vs. incense)
 

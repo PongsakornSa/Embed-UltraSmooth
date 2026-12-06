@@ -21,5 +21,11 @@
 #define TELEGRAM_BOT_TOKEN "123456:ABC..."
 #define TELEGRAM_CHAT_ID "123456789"
 
+// Discord webhook (Server settings -> Integrations -> Webhooks -> Copy Webhook URL).
+// Leave "" to disable. The URL is a secret: anyone with it can post to the channel.
+#define DISCORD_WEBHOOK_URL ""
+// Optional second webhook (another channel): all readings every DISCORD_READINGS_MS (60 s).
+#define DISCORD_READINGS_URL ""
+
 // Password for OTA firmware upload (E6)
 #define OTA_PASSWORD "change-me"

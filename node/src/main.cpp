@@ -21,10 +21,10 @@
 #include "secrets.h"
 #include "protocol.h"
 #include "drivers/pms5003.h"
-#include <DHT.h>
+#include "drivers/dht22.h" // own single-wire driver (E8)
 
 static Pms5003 pms;
-static DHT dht22(PIN_DHT, DHT22);
+static Dht22 dht22(PIN_DHT);
 static Preferences prefs;
 
 static const uint8_t BROADCAST[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
@@ -243,9 +243,8 @@ static SensorPacket readRealNode() {
     p.pm25 = p.pm10 = NAN;
   }
 
-  const float h = dht22.readHumidity();
-  const float t = dht22.readTemperature();
-  if (isfinite(t) && isfinite(h) && h >= 0 && h <= 100 && t >= -40 && t <= 80) {
+  float t, h;
+  if (HAS_DHT && dht22.read(t, h)) { // checksum + range checked in the driver
     p.temp_c = t;
     p.rh = h;
     p.sensor_flags |= SF_SHT;
@@ -264,17 +263,20 @@ static SensorPacket readRealNode() {
 
   // MQ-2: average 8 samples to smooth ADC noise
   uint32_t sum = 0;
-  for (int i = 0; i < 8; i++) sum += analogRead(PIN_SMOKE_AO);
+  if (HAS_MQ)
+    for (int i = 0; i < 8; i++) sum += analogRead(PIN_SMOKE_AO);
   p.smoke_raw = sum / 8;
-  if (p.smoke_raw < 20) {
+  if (!HAS_MQ || p.smoke_raw < 20) {
     p.smoky = 0;
   } else if (millis() > SMOKE_WARMUP_MS) { // heater still warming up -> not valid yet
     p.smoky = p.smoke_raw > SMOKE_THRESHOLD;
     p.sensor_flags |= SF_SMOKE;
   }
 
-  p.sound_raw = readSoundP2P();
-  p.sensor_flags |= SF_SOUND;
+  if (HAS_SOUND) {
+    p.sound_raw = readSoundP2P();
+    p.sensor_flags |= SF_SOUND;
+  }
   return p;
 #endif
 }
@@ -336,7 +338,9 @@ static void printReading(const SensorPacket &p) {
   }
 
   // DHT22 (single-wire GPIO)
-  if (p.sensor_flags & SF_SHT) {
+  if (!HAS_DHT) {
+    // not fitted on this board
+  } else if (p.sensor_flags & SF_SHT) {
     Serial.printf("  DHT22   %s%s temp=%.1f C  RH=%.1f %%\n", mockTag,
                   (p.sensor_flags & SF_DHT_SIMULATED) ? "SIMULATED" : "OK       ", p.temp_c, p.rh);
   } else {
@@ -349,6 +353,7 @@ static void printReading(const SensorPacket &p) {
 
   // MQ-2 (analog via 10k/20k divider, higher = more smoke)
   float vPin = adcVolts(p.smoke_raw);
+  if (HAS_MQ) {
   Serial.printf("  MQ-2    raw=%4u  pin=%.2fV  AO~%.2fV  -> ", p.smoke_raw, vPin, vPin * 1.5f);
   if (p.sensor_flags & SF_GAS_SIMULATED) {
     Serial.printf("SIMULATED (%s phase for fan test)\n",
@@ -366,7 +371,10 @@ static void printReading(const SensorPacket &p) {
     Serial.printf("          !! ADC saturated: AO wired directly? use AO->10k->GPIO%d->20k->GND\n", PIN_SMOKE_AO);
   }
 
+  } // HAS_MQ
+
   // KY-037 (analog, peak-to-peak over SOUND_WINDOW_MS, higher = louder)
+  if (!HAS_SOUND) return;
   Serial.printf("  KY-037  p2p=%4u  (GPIO%d, %d ms window)\n", p.sound_raw, PIN_SOUND_AO, SOUND_WINDOW_MS);
   if (p.sound_raw == 0) {
     uint16_t level = analogRead(PIN_SOUND_AO);
@@ -392,15 +400,22 @@ void setup() {
   Serial.begin(115200);
   pinMode(PIN_LED, OUTPUT);
   dht22.begin();
-  Serial.printf("[node] DHT22 DATA on GPIO%d\n", PIN_DHT);
+  Serial.printf("[node] %s sensors: DHT22=%d MQ=%d KY-037=%d\n", NODE_ID, HAS_DHT, HAS_MQ, HAS_SOUND);
   if (USE_PMS) pms.begin(Serial2, PIN_PMS_RX, PIN_PMS_TX);
   else Serial.println("[node] PMS5003 disabled (USE_PMS 0)");
   if (!USE_RAIN) Serial.println("[node] rain sensor disabled (USE_RAIN 0)");
   analogReadResolution(12);
   randomSeed(esp_random());
 
+  // Reset reason: 9 = brownout (supply sagged, e.g. weak power bank or thin cable).
+  Serial.printf("[node] reset reason %d%s\n", (int)esp_reset_reason(),
+                esp_reset_reason() == ESP_RST_BROWNOUT ? " (BROWNOUT: check cable / power bank)" : "");
+
   WiFi.mode(WIFI_STA);
-  WiFi.setHostname("exam-barrier-out-01");
+  // Gateway is a few metres away: lower TX power cuts the current peaks that
+  // browned out the node on a power bank (default 19.5 dBm).
+  WiFi.setTxPower(NODE_TX_POWER);
+  WiFi.setHostname("exam-barrier-" NODE_ID);
   WiFi.setSleep(false);
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
   Serial.printf("[node] joining Wi-Fi %s", WIFI_SSID);
@@ -410,16 +425,17 @@ void setup() {
     Serial.print('.');
   }
   wifiConnected = WiFi.status() == WL_CONNECTED;
+  WiFi.setTxPower(NODE_TX_POWER); // re-apply: connecting can restore the default
   if (wifiConnected) {
     Serial.printf("\n[node] Wi-Fi connected, IP %s, channel %u\n",
                   WiFi.localIP().toString().c_str(), WiFi.channel());
-    ArduinoOTA.setHostname("exam-barrier-out-01");
+    ArduinoOTA.setHostname("exam-barrier-" NODE_ID);
     ArduinoOTA.setPassword(OTA_PASSWORD);
     ArduinoOTA.onStart([] { Serial.println("[ota] update started"); });
     ArduinoOTA.onEnd([] { Serial.println("[ota] update complete, rebooting"); });
     ArduinoOTA.onError([](ota_error_t e) { Serial.printf("[ota] error %u\n", e); });
     ArduinoOTA.begin();
-    Serial.println("[ota] ready at exam-barrier-out-01.local");
+    Serial.println("[ota] ready at exam-barrier-" NODE_ID ".local");
   } else {
     Serial.println("\n[node] Wi-Fi unavailable; ESP-NOW channel hopping only, OTA disabled");
   }

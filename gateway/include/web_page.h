@@ -195,15 +195,14 @@ footer{padding-top:12px;border-top:1px solid rgba(167,170,161,.14);font-size:10.
       <button id="estop-btn" class="estop" type="button" disabled>หยุดฉุกเฉิน</button>
       <p id="fan-control-msg" class="muted small" role="status"></p>
     </section>
-    <section class="panel light" aria-labelledby="light-title">
-      <div class="panel-head"><h2 id="light-title">แสงในห้อง (LDR)</h2><span id="light-state" class="chip chip-unknown">รอข้อมูล</span></div>
-      <div class="fan-main"><span id="light-value" class="fan-value">—</span><span class="small">% ความสว่าง</span></div>
-      <p id="light-meta" class="muted small">LDR A0 · GPIO35 · ค่าเปรียบเทียบ ไม่ใช่ lux</p>
-    </section>
     <section class="panel alerts" aria-labelledby="alerts-title">
       <div class="panel-head"><h2 id="alerts-title">เหตุการณ์ล่าสุด</h2><span id="discord-state" class="chip chip-unknown">รอข้อมูล</span></div>
       <ul id="alerts-list" class="alerts-list"><li class="muted small">ยังไม่มีเหตุการณ์</li></ul>
       <p id="alerts-meta" class="muted small">Discord webhook · cooldown</p>
+    </section>
+    <section class="panel nodes" aria-labelledby="nodes-title">
+      <div class="panel-head"><h2 id="nodes-title">โหนดทั้งหมด</h2><span id="nodes-count" class="chip chip-unknown">รอข้อมูล</span></div>
+      <ul id="node-list" class="alerts-list"><li class="muted small">ยังไม่มีโหนด</li></ul>
     </section>
   </aside>
   <details class="system-block"><summary>สถานะระบบ</summary><div class="system">
@@ -226,7 +225,7 @@ const ICONS={
 const METRICS={
  temperature:{field:'temperature_c',title:'อุณหภูมิ',unit:'°C',valueUnit:'°C',min:-50,max:150,autoScale:true,digits:1,band:[24,26],target:'ต่ำสุด 24 °C · สูงสุด 26 °C',rules:{type:'range',good:[24,26],warn:[22,28]}},
  humidity:{field:'mq135_rh',title:'ความชื้น',unit:'%RH',valueUnit:'%RH',min:0,max:100,autoScale:true,digits:1},
- light:{field:'light_lux',title:'ความเข้มแสง',unit:'lx',valueUnit:'lux',min:0,max:1000000,autoScale:true,band:[300,500],target:'ต่ำสุด 300 lx · สูงสุด 500 lx',rules:{type:'range',good:[300,500],warn:[150,800]}},
+ light:{field:'light_pct',title:'ความสว่าง (LDR)',unit:'%',valueUnit:'% ความสว่าง',min:0,max:100,autoScale:true,band:[40,100],target:'ค่าเปรียบเทียบ ไม่ใช่ lux · มืดเมื่อต่ำกว่า 30%',rules:{type:'min',warn:40,bad:30}},
  sound:{field:'sound_raw',title:'ระดับเสียง',unit:'ADC',valueUnit:'ADC / 4095',min:0,max:4095,autoScale:true,target:'ไม่เกิน 1,800 ADC',rules:{type:'max',warn:1800,bad:2600}},
  mq135:{field:'mq135_raw',title:'Gas Response (Rs/R0)',unit:'Rs/R0',valueUnit:'Rs/R0',min:0,max:20,rawMin:0,rawMax:4095,autoScale:true,digits:2,target:'อัตราส่วนไม่มีหน่วย · ไม่ใช่ ppm'},
  flame:{field:'flame_raw',title:'เปลวไฟ',unit:'ADC',valueUnit:'ADC / 4095',min:0,max:4095,autoScale:true,target:'ตรวจพบเมื่อค่าต่ำกว่า 1,500 ADC',rules:{type:'min',warn:2000,bad:1500}}
@@ -313,6 +312,20 @@ class SensorChart{
 const charts=CHART_IDS.map(id=>new SensorChart(id,METRICS[id]));
 const FAN_SRC={ai:'AI',rule:'กฎ',manual:'มือ',safety:'ความปลอดภัย',none:'—'};
 function setBar(name,v){const p=Math.round((v||0)*100),bar=el('ai-'+name),label=el('ai-'+name+'-p');if(bar)bar.style.width=p+'%';if(label)label.textContent=v==null?'—':p+'%';}
+function renderNodes(d){
+ const list=(d&&d.node_list)||[];
+ el('nodes-count').textContent=list.filter(n=>n.online).length+' / '+list.length+' ออนไลน์';
+ el('nodes-count').className='chip '+(list.length&&list.every(n=>n.online)?'chip-good':'chip-warn');
+ if(!list.length){el('node-list').innerHTML='<li class="muted small">ยังไม่มีโหนด</li>';return;}
+ el('node-list').innerHTML=list.map(n=>{
+  const v=[];
+  if(n.temp!=null)v.push(n.temp.toFixed(1)+' °C · '+n.rh.toFixed(0)+' %');
+  if(n.gas!=null)v.push('ก๊าซ '+n.gas);
+  if(n.sound!=null)v.push('เสียง '+n.sound);
+  const st=n.online?'ออนไลน์ · '+n.age_s+' วิ':'ออฟไลน์ '+n.age_s+' วิ';
+  return `<li class="alert-row${n.online?'':' warn'}"><span class="alert-dot" style="background:${n.online?'var(--good)':'var(--warn)'}"></span><div><b>${n.id}</b>${n.sim?' (จำลอง)':''} <span class="muted small">${st}</span><br><span class="small">${v.join(' · ')||'—'}</span><br><span class="muted small">รับ ${n.rx} · ขาด ${n.gaps}</span></div></li>`;
+ }).join('');
+}
 function renderFan(d){
  const f=d?.fan,state=el('fan-state');
  if(d?.gas_fan_model_ready){const probability=Number(d.gas_fan_probability)||0,shouldOpen=!!d.gas_fan_should_open,outputOn=!!d.gas_fan_output_on;el('model-state').textContent='DATA MODEL · ACTIVE';el('model-state').className='model-state active';el('fan-value').textContent=outputOn?'พัดลมทำงาน':'พัดลมหยุด';el('fan-src').textContent='สั่งโดย AI · Relay GPIO18 · '+(shouldOpen?'แนะนำเปิด':'แนะนำปิด');state.textContent='โอกาสเปิด '+fmt(probability*100)+'%';state.className='chip chip-'+(shouldOpen?'warn':'good');setBar('more',probability);setBar('same',0);setBar('less',1-probability);el('fan-meta').textContent='อุณหภูมิ '+fmt(d.gas_fan_temperature_c,1)+'°C · ความชื้น '+fmt(d.gas_fan_humidity_rh,1)+'%RH · Rs/R0 '+fmt(d.gas_fan_rs_r0,2)+' · เกณฑ์ '+fmt(d.gas_fan_threshold*100)+'% · หยุดฉุกเฉินได้จากปุ่มบนเว็บ';return;}
@@ -360,7 +373,7 @@ function renderVerdict(d){
   if(VERDICT_ORDER.indexOf(st)<VERDICT_ORDER.indexOf(overall))overall=st;
   const li=document.createElement('li');li.className='chip chip-'+st;
   const dot=document.createElement('span');dot.className='dot';
-  li.append(dot,document.createTextNode(METRIC_LABEL[id]+' '+(v==null?'—':fmt(v,METRICS[id].digits||0)+(id==='temperature'?'°':id==='humidity'?'%':id==='light'?' lx':''))));
+  li.append(dot,document.createTextNode(METRIC_LABEL[id]+' '+(v==null?'—':fmt(v,METRICS[id].digits||0)+(id==='temperature'?'°':id==='humidity'?'%':id==='light'?'%':''))));
   chips.appendChild(li);
  }
  el('verdict').className='verdict'+(overall==='bad'||overall==='warn'?' '+overall:'');
@@ -387,13 +400,6 @@ function renderControls(d){
  if(estop){el('fan-value').textContent='พัดลมหยุด';el('fan-src').textContent='หยุดฉุกเฉินจากเว็บ · กดปลดเพื่อกลับโหมด AI';el('fan-state').textContent='หยุดฉุกเฉิน';el('fan-state').className='chip chip-bad';}
  else if(mode!=='auto'){el('fan-value').textContent=d.gas_fan_output_on?'พัดลมทำงาน':'พัดลมหยุด';el('fan-src').textContent='สั่งด้วยมือจากเว็บ · Relay GPIO18';el('fan-state').textContent='โหมดมือ';el('fan-state').className='chip chip-warn';}
 }
-function renderLight(d){
- const p=d?.light_pct,state=el('light-state');
- if(p==null){el('light-value').textContent='—';state.textContent='รอข้อมูล';state.className='chip chip-unknown';el('light-meta').textContent='LDR A0 · GPIO35 · ค่าเปรียบเทียบ ไม่ใช่ lux';return;}
- el('light-value').textContent=fmt(p);
- const dark=p<30;state.textContent=dark?'มืด':'สว่าง';state.className='chip chip-'+(dark?'warn':'good');
- el('light-meta').textContent='ADC '+fmt(d.light_raw)+' / 4095 · GPIO35 · ค่าเปรียบเทียบ ไม่ใช่ lux';
-}
 async function sendControl(url,body){
  controlBusy=true;renderControls(lastStatus);
  const msg=el('fan-control-msg');msg.textContent='กำลังส่งคำสั่ง…';
@@ -412,7 +418,7 @@ async function update(){
   const response=await fetch('/api/status',{cache:'no-store',signal:controller.signal});
   if(!response.ok)throw Error('HTTP '+response.status);
   const d=await response.json();lastStatus=d;
-  renderVerdict(d);renderFan(d);renderControls(d);renderLight(d);renderAlerts(d);
+  renderVerdict(d);renderFan(d);renderControls(d);renderAlerts(d);
   el('connection').textContent='Gateway ออนไลน์';el('connection').className='badge ok';el('netpie-connection').textContent=d.netpie_connected?'NETPIE เชื่อมต่อแล้ว':'NETPIE ขาดการเชื่อมต่อ';el('netpie-connection').className='badge '+(d.netpie_connected?'ok':'warn');el('node-connection').textContent=d.node_online?'Node เชื่อมต่อแล้ว':'Node ขาดการเชื่อมต่อ';el('node-connection').className='badge '+(d.node_online?'ok':'warn');
   el('message').textContent=d.netpie_connected?'':(d.netpie_http===401||d.netpie_http===403?'NETPIE ปฏิเสธ key กรุณาตรวจสอบ Client ID และ Token':'อ่าน NETPIE ไม่ได้ ตรวจสอบอินเทอร์เน็ต');
   for(const chart of charts)chart.live(d);
@@ -424,6 +430,7 @@ async function update(){
   el('ip').textContent=d.ip;
   el('rssi').textContent=d.rssi+' dBm';
   el('nodes').textContent=d.nodes_online;
+  renderNodes(d);
   el('uptime').textContent=Math.floor(d.uptime_s/3600)+' ชม. '+Math.floor(d.uptime_s%3600/60)+' นาที';
   el('nodeid').textContent=d.node_id;
   el('packets').textContent=d.received+' / '+d.gaps;
@@ -436,7 +443,7 @@ async function update(){
   el('message').textContent='ติดต่อบอร์ดไม่ได้ ตรวจสอบ Wi-Fi และไฟเลี้ยง';
   el('mq135-calibration').textContent='รอ Gateway และ Node เชื่อมต่อ';el('mq135-calibrate').disabled=true;
   for(const chart of charts)chart.live(null);
-  renderVerdict(null);renderFan(null);renderControls(null);renderLight(null);renderAlerts(null);
+  renderVerdict(null);renderFan(null);renderControls(null);renderAlerts(null);
  }finally{clearTimeout(timeout);statusBusy=false;el('refresh').disabled=false;statusTimer=setTimeout(update,STATUS_POLL_MS);}
 }
 el('time-range').addEventListener('change',()=>{const hours=Number(el('time-range').value);if(![5/60,0.25,1,72,168,360,720].includes(hours))return;selectedHours=hours;refreshHistory();});

@@ -6,6 +6,7 @@
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
 #include <Preferences.h>
+#include <Update.h>
 #include <time.h>
 #include "web_page.h"
 #include "web_metrics.h"
@@ -15,6 +16,8 @@
 #else
 #include "secrets.example.h"
 #endif
+
+void alertsStatus(JsonDocument &d); // cloud.cpp: recent alerts + Discord state
 
 static WebServer server(80);
 static String shadowCache;
@@ -35,8 +38,19 @@ enum class FanMode : uint8_t { AUTO, ON, OFF };
 static FanMode fanMode = FanMode::AUTO;
 static bool webEstop = false;
 static bool controlStateLoaded = false;
-static uint16_t lightRaw = 0;      // LDR A0, touched only by the loop task
-static bool lightSampled = false;
+static volatile uint16_t lightRaw = 0; // LDR A0, written by the loop task only
+static volatile bool lightSampled = false;
+
+static uint8_t lightPercent(uint16_t raw) {
+  const uint32_t pct = (uint32_t)raw * 100 / 4095;
+  return (uint8_t)(LIGHT_INVERT ? 100 - pct : pct);
+}
+
+bool webLightPct(uint8_t &pct) {
+  if (!lightSampled) return false;
+  pct = lightPercent(lightRaw);
+  return true;
+}
 
 static const char *fanModeName(FanMode mode) {
   return mode == FanMode::ON ? "on" : mode == FanMode::OFF ? "off" : "auto";
@@ -78,6 +92,27 @@ static bool hardwareEstop() {
   return false;
 #endif
 }
+
+static float lastFanProbability = NAN; // last model output; NAN when bypassed or inputs stale
+
+// One-paragraph fan state for the Discord readings channel (cloud task).
+void webFanSummary(char *buf, size_t n) {
+  bool on, estop;
+  FanMode mode;
+  float p;
+  {
+    Lock l;
+    on = gasFanOutputOn;
+    estop = webEstop || hardwareEstop();
+    mode = fanMode;
+    p = lastFanProbability;
+  }
+  int used = snprintf(buf, n, "Fan       %s (%s%s)\n", on ? "ON" : "OFF", fanModeName(mode),
+                      estop ? ", E-STOP" : "");
+  if (used < 0 || (size_t)used >= n) return;
+  if (isfinite(p)) snprintf(buf + used, n - used, "AI p(on)  %.2f (open at %.2f)\n", p, GAS_FAN_THRESHOLD);
+  else snprintf(buf + used, n - used, "AI p(on)  -\n");
+}
 static constexpr double MQ135_SENSOR_SUPPLY_V = 5.0;
 static constexpr double MQ135_ADC_VREF = 3.3;
 static constexpr double MQ135_ADC_DIVIDER_GAIN = 1.5; // 10k/20k divider documented on Node
@@ -98,6 +133,32 @@ static float predictGasFan(float temperature, float humidity, float gasRsR0) {
     logit += GAS_FAN_WEIGHTS[i + 1] * ((values[i] - GAS_FAN_MEAN[i]) / GAS_FAN_STD[i]);
   logit = constrain(logit, -30.0f, 30.0f);
   return 1.0f / (1.0f + expf(-logit));
+}
+
+// Robustness fallback: when the NETPIE shadow cannot be read (internet down),
+// use the node's latest ESP-NOW packet held in RAM so the AI keeps controlling the fan.
+static bool readLocalGasFanInputs(float &temperature, float &humidity, float &gasRsR0) {
+  uint16_t raw;
+  double r0Factor;
+  {
+    Lock l;
+    if (!mq135R0Ready) return false;
+    r0Factor = mq135R0Factor;
+    const NodeState *mq = mq135Node();
+    if (!mq || millis() - mq->lastSeenMs > 45000) return false;
+    const SensorPacket &p = mq->last;
+    const uint8_t need = SF_SHT | SF_SMOKE;
+    if ((p.sensor_flags & need) != need ||
+        (p.sensor_flags & (SF_GAS_SIMULATED | SF_DHT_SIMULATED | SF_SIMULATED))) return false;
+    temperature = p.temp_c;
+    humidity = p.rh;
+    raw = p.smoke_raw;
+  }
+  if (raw < 20 || raw > 4000 || !isfinite(temperature) || !isfinite(humidity)) return false;
+  const double vOut = (double)raw * MQ135_ADC_VREF / 4095.0 * MQ135_ADC_DIVIDER_GAIN;
+  if (vOut <= 0 || vOut >= MQ135_SENSOR_SUPPLY_V || !isfinite(r0Factor) || r0Factor <= 0) return false;
+  gasRsR0 = (MQ135_SENSOR_SUPPLY_V / vOut - 1.0) / r0Factor;
+  return isfinite(gasRsR0) && gasRsR0 >= 0;
 }
 
 static bool readGasFanInputs(float &temperature, float &humidity, float &gasRsR0) {
@@ -148,18 +209,31 @@ static void updateGasFanOutput() {
       // Manual mode or emergency stop: the model is bypassed.
       driveFanLocked(!hwStop && !webEstop && fanMode == FanMode::ON, nowMs);
       gasFanCandidateCount = 0;
+      lastFanProbability = NAN; // model bypassed
       return;
     }
   }
   float temperature, humidity, gasRsR0;
-  const bool inputsOk = readGasFanInputs(temperature, humidity, gasRsR0);
+  bool inputsOk = readGasFanInputs(temperature, humidity, gasRsR0);
+  static bool usingLocal = false;
+  if (!inputsOk) {
+    inputsOk = readLocalGasFanInputs(temperature, humidity, gasRsR0);
+    if (inputsOk != usingLocal)
+      Serial.printf("[gas-fan] input source: %s\n", inputsOk ? "local ESP-NOW (cloud unavailable)" : "none");
+    usingLocal = inputsOk;
+  } else if (usingLocal) {
+    usingLocal = false;
+    Serial.println("[gas-fan] input source: NETPIE shadow");
+  }
   if (!inputsOk) {
     Lock l;
     if (fanMode == FanMode::AUTO) driveFanLocked(false, nowMs); // fail-safe off on stale inputs
     gasFanCandidateCount = 0;
+    lastFanProbability = NAN;
     return;
   }
   const float probability = predictGasFan(temperature, humidity, gasRsR0);
+  { Lock l; lastFanProbability = probability; }
   const bool shouldOpen = probability >= GAS_FAN_THRESHOLD;
   if (shouldOpen == gasFanOutputOn) {
     gasFanCandidateCount = 0;
@@ -177,6 +251,8 @@ static void updateGasFanOutput() {
     if (fanMode != FanMode::AUTO || webEstop) return;
     driveFanLocked(shouldOpen, nowMs);
     gasFanCandidateCount = 0;
+    if (shouldOpen) raiseAlert("gas", "AI turned the fan ON (p=%.2f, %.1f C, Rs/R0 %.2f)",
+                               probability, temperature, gasRsR0);
     Serial.printf("[gas-fan] %s p=%.3f temp=%.2f rh=%.1f rs/r0=%.3f\n",
                   shouldOpen ? "ON" : "OFF", probability, temperature, humidity, gasRsR0);
   }
@@ -265,6 +341,11 @@ static void calibrateMQ135Response() {
   server.send(200, "application/json; charset=utf-8", body);
 }
 
+static volatile uint32_t lastCloudLatencyMs = 0;
+uint32_t webCloudLatencyMs() { return lastCloudLatencyMs; }
+static volatile uint32_t lastE2eLatencyMs = 0;
+uint32_t webE2eLatencyMs() { return lastE2eLatencyMs; }
+
 // Called only by webDataTask: blocking HTTPS never stalls the HTTP server loop.
 void webCloudRefresh() {
   static uint32_t lastTry = 0;
@@ -275,6 +356,7 @@ void webCloudRefresh() {
   bool ok = false;
   String body;
   if (WiFi.status() == WL_CONNECTED) {
+    TlsLock tls; // one HTTPS session at a time (see app.h)
     WiFiClientSecure client;
     client.setInsecure(); // same encrypted-only TLS policy as the existing cloud client
     client.setHandshakeTimeout(5);
@@ -293,6 +375,30 @@ void webCloudRefresh() {
           if (!deserializeJson(doc, http.getStream()) && doc["data"].is<JsonObject>()) {
             serializeJson(doc["data"], body);
             ok = true;
+            // Cloud latency: publish (MQTT/TLS) -> NETPIE shadow -> REST read back,
+            // measured on one clock. Logged once per new snapshot; includes up to
+            // WEB_SHADOW_POLL_MS of polling delay.
+            // End-to-end latency (test plan IV): node sample -> ESP-NOW -> gateway ->
+            // MQTT/TLS -> NETPIE shadow -> the dashboard's read of that shadow.
+            // rx_ms is the gateway millis() when the packet arrived, so both ends
+            // use one clock; the ESP-NOW leg is added as ESPNOW_ONEWAY_MS.
+            // Counted once per new node packet (seq), so buffered replays are ignored.
+            static uint32_t lastE2eSeq = 0;
+            const uint32_t rxMs = doc["data"]["rx_ms"] | 0U;
+            const uint32_t seq = doc["data"]["mq135_seq"] | 0U;
+            if (rxMs && seq && seq != lastE2eSeq && rxMs <= millis() && millis() - rxMs < 60000) {
+              lastE2eSeq = seq;
+              lastE2eLatencyMs = millis() - rxMs + ESPNOW_ONEWAY_MS;
+              Serial.printf("[metrics] e2e_latency_ms=%lu\n", (unsigned long)lastE2eLatencyMs);
+            }
+            static uint32_t lastPubMs = 0; // guarded by webDataTask (single caller)
+            const uint32_t pubMs = doc["data"]["pub_ms"] | 0U;
+            const uint32_t nowMs = millis();
+            if (pubMs && pubMs != lastPubMs && pubMs <= nowMs && nowMs - pubMs < 60000) {
+              lastPubMs = pubMs;
+              lastCloudLatencyMs = nowMs - pubMs;
+              Serial.printf("[metrics] cloud_latency_ms=%lu\n", (unsigned long)(nowMs - pubMs));
+            }
           }
         }
       }
@@ -373,6 +479,7 @@ void webHistoryRefresh() {
     metric["order"] = "asc";
     String request;
     serializeJson(query, request);
+    TlsLock tls; // one HTTPS session at a time (see app.h)
     WiFiClientSecure client;
     client.setInsecure();
     client.setHandshakeTimeout(5);
@@ -593,6 +700,11 @@ static void sampleLight() {
   for (int i = 0; i < 8; ++i) sum += analogRead(PIN_LIGHT_AO);
   lightRaw = sum / 8;
   lightSampled = true;
+  static uint32_t lastLogMs = 0;
+  if (millis() - lastLogMs >= 10000) { // serial proof that the LDR is wired
+    lastLogMs = millis();
+    Serial.printf("[light] raw=%u bright=%u%%\n", (unsigned)lightRaw, (unsigned)lightPercent(lightRaw));
+  }
 }
 
 static void statusResponse() {
@@ -657,9 +769,8 @@ static void statusResponse() {
   d["light_pct"] = nullptr;
   if (lightSampled) {
     // Relative brightness only: an LDR module is not calibrated in lux.
-    const uint32_t pct = (uint32_t)lightRaw * 100 / 4095;
-    d["light_raw"] = lightRaw;
-    d["light_pct"] = LIGHT_INVERT ? 100 - pct : pct;
+    d["light_raw"] = (uint16_t)lightRaw;
+    d["light_pct"] = lightPercent(lightRaw);
   }
   d["pm25"] = nullptr;
   d["pm10"] = nullptr;
@@ -722,6 +833,13 @@ static void statusResponse() {
       } else if (ts > 1600000000U && shadow["mq135_age_s"].is<uint32_t>() &&
                  ts >= mqAgeAtSnapshot) {
         sampleMs = (uint64_t)(ts - mqAgeAtSnapshot) * 1000ULL;
+      }
+    } else if (strcmp(metric.id, "light") == 0) {
+      // LDR is wired to this board: show the local reading, not a delayed cloud copy.
+      if (lightSampled && nowMs) {
+        hasValue = true;
+        value = lightPercent(lightRaw);
+        sampleMs = nowMs;
       }
     } else if (!isMq135) {
       JsonVariantConst shadowValue = shadow[metric.field];
@@ -786,6 +904,30 @@ static void statusResponse() {
   d["gaps"] = node["gaps"] | 0U;
   d["duplicates"] = node["dup"] | 0U;
   d["nodes_online"] = shadow["nodes_online"] | 0;
+  {
+    // Every node the gateway has heard (live, from ESP-NOW): Scalability panel.
+    Lock l;
+    JsonArray list = d["node_list"].to<JsonArray>();
+    int online = 0;
+    for (int i = 0; i < g.nodeCount; i++) {
+      const NodeState &n = g.nodes[i];
+      const SensorPacket &p = n.last;
+      uint32_t age = (millis() - n.lastSeenMs) / 1000;
+      bool on = n.received && millis() - n.lastSeenMs < NODE_OFFLINE_MS;
+      if (on) online++;
+      JsonObject o = list.add<JsonObject>();
+      o["id"] = n.id;
+      o["online"] = on;
+      o["sim"] = n.simulated;
+      o["age_s"] = age;
+      o["rx"] = n.received;
+      o["gaps"] = n.gaps;
+      if ((p.sensor_flags & SF_SHT) && isfinite(p.temp_c)) { o["temp"] = p.temp_c; o["rh"] = p.rh; }
+      if (p.sensor_flags & SF_SMOKE) o["gas"] = p.smoke_raw;
+      if (p.sensor_flags & SF_SOUND) o["sound"] = p.sound_raw;
+    }
+    d["nodes_online"] = online;
+  }
   d["mqtt_connected"] = cloudOk;
   d["ip"] = WiFi.localIP().toString();
   d["rssi"] = WiFi.RSSI();
@@ -793,10 +935,68 @@ static void statusResponse() {
   d["published"] = published;
   d["publish_failed"] = failed;
   d["buffered"] = buffered;
+  alertsStatus(d);
   String body;
   serializeJson(d, body);
   server.sendHeader("Cache-Control", "no-store");
   server.send(200, "application/json; charset=utf-8", body);
+}
+
+// ---------------------------------------------------------- browser OTA (E6)
+// Second OTA path next to ArduinoOTA: any phone/PC on the same Wi-Fi opens
+// http://<gateway-ip>/update, logs in (user "admin", password OTA_PASSWORD)
+// and uploads firmware.bin. The new image goes to the inactive OTA slot and is
+// only booted after Update verifies it, so a failed upload keeps the old firmware.
+static const char OTA_PAGE[] PROGMEM = R"HTML(<!doctype html><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1">
+<title>Gateway OTA</title><body style="font-family:sans-serif;max-width:420px;margin:2em auto">
+<h2>Firmware update (OTA)</h2><p>Select <code>.pio/build/gateway/firmware.bin</code></p>
+<form method=POST action=/update enctype=multipart/form-data>
+<input type=file name=fw accept=.bin required><button>Upload</button></form>
+<p id=s></p><script>document.forms[0].onsubmit=()=>{s.textContent='Uploading... do not close';}</script>)HTML";
+
+static bool otaAuthOk() {
+  if (server.authenticate("admin", OTA_PASSWORD)) return true;
+  server.requestAuthentication(BASIC_AUTH, "gateway-ota");
+  return false;
+}
+
+static bool otaPrevEstop = false; // E-stop state before the upload froze the fan
+
+static void otaUploadChunk() {
+  static bool authorized = false;
+  HTTPUpload &up = server.upload();
+  if (up.status == UPLOAD_FILE_START) {
+    authorized = server.authenticate("admin", OTA_PASSWORD);
+    if (!authorized) return;
+    Serial.printf("[ota] web upload %s\n", up.filename.c_str());
+    { Lock l; otaPrevEstop = webEstop; webEstop = true; driveFanLocked(false, millis()); } // fan off during update (RAM only)
+    if (!Update.begin(UPDATE_SIZE_UNKNOWN, U_FLASH)) Update.printError(Serial);
+  } else if (!authorized) {
+    return;
+  } else if (up.status == UPLOAD_FILE_WRITE) {
+    if (Update.write(up.buf, up.currentSize) != up.currentSize) Update.printError(Serial);
+  } else if (up.status == UPLOAD_FILE_END) {
+    if (Update.end(true)) Serial.printf("[ota] web upload OK, %u bytes\n", up.totalSize);
+    else Update.printError(Serial);
+  } else if (up.status == UPLOAD_FILE_ABORTED) {
+    Update.abort();
+    Serial.println("[ota] web upload aborted");
+  }
+}
+
+static void otaUploadDone() {
+  if (!otaAuthOk()) return;
+  const bool ok = !Update.hasError() && Update.isFinished();
+  if (!ok) {
+    { Lock l; webEstop = otaPrevEstop; } // old firmware keeps running; restore the E-stop state
+    server.send(500, "text/plain", String("OTA failed: ") + Update.errorString());
+    return;
+  }
+  // The hold was never saved to flash, so the new firmware boots with the saved E-stop state.
+  server.send(200, "text/plain", "OTA OK - rebooting into new firmware");
+  delay(500);
+  ESP.restart();
 }
 
 void webPoll() {
@@ -813,6 +1013,10 @@ void webPoll() {
     server.on("/api/fan", HTTP_POST, fanCommandResponse);
     server.on("/api/estop", HTTP_POST, estopCommandResponse);
     server.on("/api/history", HTTP_GET, historyResponse);
+    server.on("/update", HTTP_GET, [] {
+      if (otaAuthOk()) server.send_P(200, "text/html; charset=utf-8", OTA_PAGE);
+    });
+    server.on("/update", HTTP_POST, otaUploadDone, otaUploadChunk);
     server.onNotFound([] { server.send(404, "text/plain", "Not found"); });
     server.begin();
     started = true;

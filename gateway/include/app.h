@@ -132,7 +132,17 @@ struct Lock { // RAII mutex guard: Lock l; ...access g...
   ~Lock() { xSemaphoreGive(gMutex); }
 };
 
-struct AlertMsg { char text[160]; };
+// Only one short-lived HTTPS (TLS) session at a time: the MQTT/TLS link is always
+// open, and a second + third mbedTLS handshake at once ran out of heap
+// ("SSL - Memory allocation failed"). Discord and NETPIE REST take turns.
+extern SemaphoreHandle_t gTlsMutex;
+struct TlsLock {
+  bool ok;
+  explicit TlsLock(uint32_t waitMs = 15000) { ok = xSemaphoreTake(gTlsMutex, pdMS_TO_TICKS(waitMs)) == pdTRUE; }
+  ~TlsLock() { if (ok) xSemaphoreGive(gTlsMutex); }
+};
+
+struct AlertMsg { char key[16]; char text[160]; };
 void raiseAlert(const char *key, const char *fmt, ...); // with per-key cooldown
 
 // Helper: best real (non-simulated) outdoor node that is online, or nullptr.
@@ -140,6 +150,7 @@ void raiseAlert(const char *key, const char *fmt, ...); // with per-key cooldown
 const NodeState *primaryOutdoorNode();
 // Includes stale data so the web page can show its age. Call with gMutex held.
 const NodeState *mq135Node();
+const NodeState *soundNode(); // newest real node with a KY-037 reading (prefers SOUND_NODE_ID)
 
 // ------------------------------------------------------------------ modules
 void inputsBegin();      void inputTask(void *);
@@ -153,6 +164,10 @@ void flameBegin();       void flameTask(void *); // E2: DO edge ISR -> task noti
 void aiTask(void *);
 void cloudTask(void *);
 void displayBegin();     void displayUpdate();
+void webFanSummary(char *buf, size_t n); // fan + AI lines for the Discord readings channel
+uint32_t webE2eLatencyMs();   // sensor -> dashboard latency of the last new packet, 0 = none yet
+uint32_t webCloudLatencyMs(); // last publish -> NETPIE -> read-back time, 0 = none yet
+bool webLightPct(uint8_t &pct); // latest LDR brightness 0..100, false before first sample
 void webPoll(); // local HTTP dashboard, serviced by the Arduino loop task
 
 void webCloudRefresh(); // read NETPIE REST shadow; called only by cloudTask

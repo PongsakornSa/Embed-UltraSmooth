@@ -1,5 +1,5 @@
 // cloud.cpp - Wi-Fi, NETPIE (MQTT over TLS, E5), store-and-forward (E4),
-// dashboard commands, Telegram alerts (M6) and OTA updates (E6).
+// dashboard commands, Discord/Telegram alerts (M6) and OTA updates (E6).
 #include "app.h"
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
@@ -17,6 +17,15 @@
 #warning "include/secrets.h not found - using secrets.example.h placeholders (copy and fill it in)"
 #include "secrets.example.h"
 #endif
+#ifndef DISCORD_WEBHOOK_URL
+#define DISCORD_WEBHOOK_URL "" // older secrets.h without Discord: alerts stay local
+#endif
+#ifndef DISCORD_READINGS_URL
+#define DISCORD_READINGS_URL "" // second webhook: periodic readings; "" = off
+#endif
+#ifndef DISCORD_READINGS_MS
+#define DISCORD_READINGS_MS 60000UL // Discord rate-limits webhooks; keep >= 10 s
+#endif
 
 static WiFiClientSecure tlsClient;
 static PubSubClient mqtt(tlsClient);
@@ -24,6 +33,11 @@ static PubSubClient mqtt(tlsClient);
 // ------------------------------------------------------------------ alerts
 static portMUX_TYPE alertMux = portMUX_INITIALIZER_UNLOCKED;
 static struct { char key[16]; uint32_t lastMs; } cooldown[16];
+// Last alerts for the web page (newest first) and the Discord link state.
+struct AlertRecord { char kind[16]; char text[160]; uint32_t at; bool sent; };
+static AlertRecord recentAlerts[5];
+static uint8_t recentCount = 0;
+static int8_t discordState = -1; // -1 unknown, 0 last send failed, 1 last send OK
 
 void raiseAlert(const char *key, const char *fmt, ...) {
   uint32_t now = millis();
@@ -47,6 +61,8 @@ void raiseAlert(const char *key, const char *fmt, ...) {
   if (!send) return;
 
   AlertMsg m;
+  strncpy(m.key, key, sizeof(m.key) - 1);
+  m.key[sizeof(m.key) - 1] = 0;
   va_list ap;
   va_start(ap, fmt);
   vsnprintf(m.text, sizeof(m.text), fmt, ap);
@@ -57,6 +73,8 @@ void raiseAlert(const char *key, const char *fmt, ...) {
 
 static bool sendTelegram(const char *text) {
   if (strchr(TELEGRAM_BOT_TOKEN, ':') == nullptr || strstr(TELEGRAM_BOT_TOKEN, "...")) return false;
+  TlsLock tls;
+  if (!tls.ok) return false;
   WiFiClientSecure tg;
   tg.setInsecure(); // encrypted; Telegram certificate not pinned (see README)
   HTTPClient http;
@@ -73,12 +91,128 @@ static bool sendTelegram(const char *text) {
   return code == 200;
 }
 
+static bool discordConfigured() { return strncmp(DISCORD_WEBHOOK_URL, "https://", 8) == 0; }
+static bool readingsConfigured() { return strncmp(DISCORD_READINGS_URL, "https://", 8) == 0; }
+
+static bool postDiscord(const char *url, const String &content) {
+  TlsLock tls; // declared first: released after dc has freed its TLS buffers
+  if (!tls.ok) { Serial.println("[discord] TLS busy, skipped"); return false; }
+  WiFiClientSecure dc;
+  dc.setInsecure(); // encrypted; certificate not pinned (same policy as Telegram)
+  dc.setHandshakeTimeout(5);
+  HTTPClient http;
+  http.setConnectTimeout(4000);
+  http.setTimeout(4000);
+  if (!http.begin(dc, url)) return false;
+  http.addHeader("Content-Type", "application/json");
+  JsonDocument doc;
+  doc["username"] = "Smart Classroom";
+  doc["content"] = content;
+  String body;
+  serializeJson(doc, body);
+  int code = http.POST(body);
+  http.end();
+  Serial.printf("[discord] HTTP %d\n", code);
+  return code == 204 || code == 200; // webhooks answer 204 No Content
+}
+
+static bool sendDiscord(const char *text) {
+  if (!discordConfigured()) return false;
+  return postDiscord(DISCORD_WEBHOOK_URL, String("**[Smart Classroom]** ") + text);
+}
+
+// Every measured value in one code block, for the readings channel.
+static String buildReadingsText() {
+  String s = "```\n";
+  char line[112];
+  {
+    Lock l;
+    const NodeState *mq = mq135Node();
+    if (mq && millis() - mq->lastSeenMs < MQ135_STALE_MS) {
+      const SensorPacket &p = mq->last;
+      if ((p.sensor_flags & SF_SHT) && isfinite(p.temp_c) && isfinite(p.rh)) {
+        snprintf(line, sizeof(line), "Temp      %.1f C\nHumidity  %.1f %%RH\n", p.temp_c, p.rh);
+        s += line;
+      }
+      snprintf(line, sizeof(line), "Gas ADC   %u%s\n", p.smoke_raw,
+               (p.sensor_flags & SF_SMOKE) ? "" : " (warming up)");
+      s += line;
+    } else {
+      s += "Node      offline\n";
+    }
+    const NodeState *sn = soundNode();
+    if (sn) {
+      snprintf(line, sizeof(line), "Sound     %u ADC p2p (%s)\n", sn->last.sound_raw, sn->id);
+      s += line;
+    }
+    if (g.flame.valid) {
+      snprintf(line, sizeof(line), "Flame     %s (AO %u)\n", g.flame.detected ? "DETECTED" : "clear", g.flame.raw);
+      s += line;
+    }
+  }
+  uint8_t pct;
+  if (webLightPct(pct)) {
+    snprintf(line, sizeof(line), "Light     %u %%\n", pct);
+    s += line;
+  }
+  webFanSummary(line, sizeof(line));
+  s += line;
+  s += "```";
+  return s;
+}
+
+// Sends to every configured channel and remembers the result for the web page.
+static void deliverAlert(const char *key, const char *text) {
+  const bool discordOk = sendDiscord(text);
+  const bool telegramOk = sendTelegram(text);
+  portENTER_CRITICAL(&alertMux);
+  if (discordConfigured()) discordState = discordOk ? 1 : 0;
+  for (int i = (recentCount < 5 ? recentCount : 4); i > 0; --i) recentAlerts[i] = recentAlerts[i - 1];
+  AlertRecord &r = recentAlerts[0];
+  strncpy(r.kind, key, sizeof(r.kind) - 1); r.kind[sizeof(r.kind) - 1] = 0;
+  strncpy(r.text, text, sizeof(r.text) - 1); r.text[sizeof(r.text) - 1] = 0;
+  time_t now = time(nullptr);
+  r.at = now > 1600000000 ? (uint32_t)now : 0;
+  r.sent = discordOk || telegramOk;
+  if (recentCount < 5) recentCount++;
+  portEXIT_CRITICAL(&alertMux);
+}
+
+// Called by the web server for /api/status.
+void alertsStatus(JsonDocument &d) {
+  AlertRecord copy[5];
+  uint8_t count;
+  int8_t state;
+  portENTER_CRITICAL(&alertMux);
+  count = recentCount;
+  state = discordState;
+  for (uint8_t i = 0; i < count; ++i) copy[i] = recentAlerts[i];
+  portEXIT_CRITICAL(&alertMux);
+  JsonArray list = d["alerts"].to<JsonArray>();
+  for (uint8_t i = 0; i < count; ++i) {
+    JsonObject a = list.add<JsonObject>();
+    a["kind"] = copy[i].kind;
+    a["message"] = copy[i].text;
+    a["at"] = copy[i].at;
+    a["sent"] = copy[i].sent;
+  }
+  if (state < 0) d["discord_ok"] = nullptr;
+  else d["discord_ok"] = state == 1;
+  d["discord_configured"] = discordConfigured();
+  d["discord_cooldown_s"] = ALERT_COOLDOWN_MS / 1000;
+}
+
 // ------------------------------------------------------------------ snapshot
+// Connection-time metrics, written by cloudTask, published in every snapshot so a
+// field test can be recorded from the cloud with the boards on battery power.
+static float metricWifiPct = 0, metricMqttPct = 0;
+
 static String buildSnapshot() {
   JsonDocument doc;
   JsonObject d = doc["data"].to<JsonObject>();
   Lock l;
   d["ts"] = (uint32_t)time(nullptr);
+  d["pub_ms"] = millis(); // gateway clock: read back from the shadow to measure cloud latency
 #if !GATEWAY_WEB_ONLY
   const IndoorState &in = g.in;
   if (!isnan(in.tempC)) d["in_temp"] = serialized(String(in.tempC, 2));
@@ -102,6 +236,10 @@ static String buildSnapshot() {
   d["mq135_pm25"] = nullptr;
   d["mq135_pm10"] = nullptr;
   d["sound_raw"] = nullptr;
+  d["light_lux"] = nullptr; // old BH1750 field: clear the stale shadow value
+  d["light_pct"] = nullptr;
+  uint8_t lightPct;
+  if (webLightPct(lightPct)) d["light_pct"] = lightPct; // LDR, relative brightness
   if (g.flame.valid) {
     d["flame_raw"] = g.flame.raw;
     d["flame_detected"] = g.flame.detected ? 1 : 0;
@@ -117,6 +255,7 @@ static String buildSnapshot() {
     if (ageMs < MQ135_STALE_MS) {
       d["mq135_raw"] = mq->last.smoke_raw;
       d["mq135_online"] = 1;
+      d["rx_ms"] = mq->lastSeenMs; // gateway clock at packet arrival (e2e latency)
       if (mq->last.sensor_flags & SF_SHT) {
         if (isfinite(mq->last.temp_c)) {
           d["mq135_temp"] = mq->last.temp_c;
@@ -126,13 +265,14 @@ static String buildSnapshot() {
         }
         if (isfinite(mq->last.rh)) d["mq135_rh"] = mq->last.rh;
       }
-      if (mq->last.sensor_flags & SF_SOUND) d["sound_raw"] = mq->last.sound_raw;
       if (mq->last.sensor_flags & SF_PMS) {
         if (isfinite(mq->last.pm25)) d["mq135_pm25"] = mq->last.pm25;
         if (isfinite(mq->last.pm10)) d["mq135_pm10"] = mq->last.pm10;
       }
     }
   }
+
+  if (const NodeState *sn = soundNode()) d["sound_raw"] = sn->last.sound_raw;
 
   const NodeState *out = primaryOutdoorNode();
   if (out) {
@@ -180,13 +320,25 @@ static String buildSnapshot() {
     o["gaps"] = n.gaps;
     o["dup"] = n.duplicates;
     o["sim"] = n.simulated ? 1 : 0;
-    if (n.simulated) { o["pm25"] = n.last.pm25; o["temp"] = n.last.temp_c; }
+    o["seq"] = n.last.seq;
+    const SensorPacket &np = n.last;
+    if ((np.sensor_flags & SF_SHT) && isfinite(np.temp_c)) { o["temp"] = np.temp_c; o["rh"] = np.rh; }
+    if (np.sensor_flags & SF_SMOKE) o["gas"] = np.smoke_raw;
+    if (np.sensor_flags & SF_SOUND) o["sound"] = np.sound_raw;
   }
   d["nodes_online"] = online;
   d["uptime_s"] = millis() / 1000;
   d["boots"] = g.stats.bootCount;
   d["heap"] = ESP.getFreeHeap();
   d["buffered"] = g.stats.buffered;
+  d["flushed"] = g.stats.flushed;
+  d["pub_ok"] = g.stats.published;
+  d["pub_fail"] = g.stats.publishFailed;
+  d["heap_min"] = ESP.getMinFreeHeap();
+  d["wifi_pct"] = serialized(String(metricWifiPct, 2));
+  d["mqtt_pct"] = serialized(String(metricMqttPct, 2));
+  if (webCloudLatencyMs()) d["cloud_latency_ms"] = webCloudLatencyMs();
+  if (webE2eLatencyMs()) d["e2e_latency_ms"] = webE2eLatencyMs();
 
   String s;
   serializeJson(doc, s);
@@ -305,6 +457,9 @@ void cloudTask(void *) {
 
   bool otaStarted = false, bootAlertSent = false;
   uint32_t lastPublish = 0, lastMqttTry = 0, wifiLostSince = 0;
+  // Metrics (test plan IV): time with Wi-Fi / MQTT up, sampled every loop
+  uint64_t wifiUpMs = 0, mqttUpMs = 0, totalMs = 0;
+  uint32_t lastLoopMs = millis(), lastMetricsMs = millis();
 
   for (;;) {
     uint32_t now = millis();
@@ -330,6 +485,32 @@ void cloudTask(void *) {
     bool cloudOk = wifiUp && mqtt.connected();
     { Lock l; g.cloudOk = cloudOk; }
 
+    const uint32_t dt = now - lastLoopMs;
+    lastLoopMs = now;
+    totalMs += dt;
+    if (wifiUp) wifiUpMs += dt;
+    if (cloudOk) mqttUpMs += dt;
+    if (totalMs) { metricWifiPct = 100.0f * wifiUpMs / totalMs; metricMqttPct = 100.0f * mqttUpMs / totalMs; }
+    if (now - lastMetricsMs >= METRICS_PERIOD_MS) {
+      lastMetricsMs = now;
+      uint32_t rx = 0, dup = 0, gaps = 0, pubOk, pubFail, buffered, flushed, boots;
+      {
+        Lock l;
+        const NodeState *mq = mq135Node();
+        if (mq) { rx = mq->received; dup = mq->duplicates; gaps = mq->gaps; }
+        pubOk = g.stats.published; pubFail = g.stats.publishFailed;
+        buffered = g.stats.buffered; flushed = g.stats.flushed; boots = g.stats.bootCount;
+      }
+      // One parseable line per minute; tools/metrics.py turns these into mean/min/max.
+      Serial.printf("[metrics] up_s=%lu boots=%lu wifi_pct=%.2f mqtt_pct=%.2f pub_ok=%lu pub_fail=%lu "
+                    "buffered=%lu flushed=%lu rx=%lu dup=%lu gaps=%lu heap_min=%u\n",
+                    (unsigned long)(now / 1000), (unsigned long)boots,
+                    totalMs ? 100.0 * wifiUpMs / totalMs : 0.0, totalMs ? 100.0 * mqttUpMs / totalMs : 0.0,
+                    (unsigned long)pubOk, (unsigned long)pubFail, (unsigned long)buffered,
+                    (unsigned long)flushed, (unsigned long)rx, (unsigned long)dup, (unsigned long)gaps,
+                    (unsigned)ESP.getMinFreeHeap());
+    }
+
     if (now - lastPublish >= PUBLISH_PERIOD_MS) {
       lastPublish = now;
       String snap = buildSnapshot();
@@ -348,12 +529,18 @@ void cloudTask(void *) {
         bootAlertSent = true;
         char msg[64];
         snprintf(msg, sizeof(msg), "Gateway online (boot #%lu)", (unsigned long)g.stats.bootCount);
-        sendTelegram(msg);
+        deliverAlert("boot", msg);
       }
       AlertMsg m;
       if (xQueueReceive(qAlerts, &m, 0) == pdTRUE) {
-        sendTelegram(m.text);
+        deliverAlert(m.key, m.text);
         if (mqtt.connected()) mqtt.publish(TOPIC_ALERT, m.text);
+      } else if (readingsConfigured()) {
+        static uint32_t lastReadingsMs = 0;
+        if (lastReadingsMs == 0 || now - lastReadingsMs >= DISCORD_READINGS_MS) {
+          lastReadingsMs = now ? now : 1;
+          postDiscord(DISCORD_READINGS_URL, buildReadingsText());
+        }
       }
     }
 

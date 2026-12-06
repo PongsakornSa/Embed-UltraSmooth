@@ -9,6 +9,7 @@
 #define GATEWAY_WEB_ONLY 1
 #endif
 #define GATEWAY_GAS_FAN_CONTROL 1 // trained model drives only PIN_FAN_PWM; fail-safe off on stale inputs
+#define SOUND_NODE_ID "out-02" // KY-037 lives on the second physical node
 #define MQ135_NODE_ID "out-01" // existing protocol v2 smoke_raw carries this node's MQ-135 ADC
 #define MQ135_STALE_MS 30000UL
 
@@ -24,14 +25,14 @@
 #define PIN_LIMIT_CLOSED 14   // window fully-closed limit switch, to GND
 #define PIN_FAN_RELAY 18      // relay module IN for the fan
 #define PIN_FAN_PWM PIN_FAN_RELAY // legacy name; output is binary when using a relay
-#define FAN_RELAY_ACTIVE_LOW 1 // common relay-module polarity; set 0 for active-high modules
+#define FAN_RELAY_ACTIVE_LOW 0 // this module is active-high (relay LED on when IN is HIGH)
 #define PIN_SERVO 19          // window servo signal
 #define PIN_LED_STATUS 2      // on-board LED: solid = cloud OK, blink = offline
 // Flame sensor module (3V3). DO shares GPIO27 with PIN_PRESENCE, which is only
 // used when GATEWAY_WEB_ONLY is 0 - pick another pin before re-enabling that mode.
-#define PIN_FLAME_DO 27       // digital out -> GPIO interrupt (E2), LOW = flame
+#define PIN_FLAME_DO 27       // digital out -> GPIO interrupt (E2), polarity: FLAME_DO_ACTIVE_LOW
 #define PIN_FLAME_AO 39       // analog out on VN (ADC1), lower = stronger IR
-#define FLAME_DO_ACTIVE_LOW 1
+#define FLAME_DO_ACTIVE_LOW 0 // this module drives DO HIGH on flame (DO LED off + LOW = no flame)
 // LDR light module (VCC from 3V3, never 5V). D0 is not used.
 #define PIN_LIGHT_AO 35       // A0 -> ADC1 (ADC2 is blocked while Wi-Fi runs)
 #define LIGHT_INVERT 1        // most LDR modules: brighter light = lower voltage
@@ -75,6 +76,10 @@
 #define SENSOR_PERIOD_MS 5000
 #define PUBLISH_PERIOD_MS 5000  // publish the latest snapshot every 5 s
 #define WEB_SHADOW_POLL_MS 2000 // read NETPIE shadow every 2 s
+// Node -> gateway one-way ESP-NOW time, = half the ACK round trip measured by the
+// node ([stats] rtt avg 6.6-7.4 ms on 2026-12-06). Added to the sensor -> dashboard latency.
+#define ESPNOW_ONEWAY_MS 4
+#define METRICS_PERIOD_MS 60000UL // [metrics] serial line for the test plan
 #define AI_PERIOD_MS 60000
 #define LOG_PERIOD_MS 60000                 // Serial LOG line (AI training data)
 #define ALERT_COOLDOWN_MS (15UL * 60 * 1000)

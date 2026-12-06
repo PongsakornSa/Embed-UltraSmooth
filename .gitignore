@@ -24,3 +24,9 @@ dashboard/config.local.js
 # Local firmware snapshots and superseded DHT drivers
 node/backups/
 node/include/drivers/
+
+# raw field-test serial logs (24 h is ~160 MB); results go in docs/test_plan.md
+progress/metrics/*.log
+progress/metrics/*.jsonl
+progress/metrics/*.out
+progress/metrics/*.err
