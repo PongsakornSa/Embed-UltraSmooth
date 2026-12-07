@@ -45,6 +45,10 @@ Open http://localhost:8080 and enter the gateway's Client ID and Token in the
 settings dialog (stored in this browser's localStorage only). Or copy
 `config.local.example.js` to `config.local.js` (git-ignored) to skip the dialog.
 
+> If the page loads but shows no values, serve it through `python -m http.server`
+> instead of opening the file directly; browsers often block the NETPIE request
+> from a `file://` page.
+
 Keys are never in the repo. Do not host the page publicly with keys built in:
 anyone with the token can read the data and send commands.
 
