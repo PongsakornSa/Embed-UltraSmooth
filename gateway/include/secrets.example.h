@@ -12,9 +12,11 @@
 #define NETPIE_SECRET "your-device-secret"
 
 // Root CA of mqtt.netpie.io in PEM format, for verified TLS (E5).
-// Get it with:  openssl s_client -connect mqtt.netpie.io:8883 -showcerts
-// and paste the LAST certificate of the chain (the root) here.
-// Leave empty ("") to encrypt without certificate verification (weaker).
+// The root (USERTrust RSA) is ready in netpie_root_ca.h. To verify the server:
+//   #include "netpie_root_ca.h"
+//   #define NETPIE_ROOT_CA NETPIE_ROOT_CA_PEM
+// Leave empty ("") to encrypt without certificate verification (weaker, but
+// less heap during the TLS handshake; this is what the deployed gateway uses).
 #define NETPIE_ROOT_CA ""
 
 // Telegram bot (talk to @BotFather to create one, then get your chat id)
