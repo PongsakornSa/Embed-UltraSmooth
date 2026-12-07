@@ -118,7 +118,7 @@ static bool postDiscord(const char *url, const String &content) {
 
 static bool sendDiscord(const char *text) {
   if (!discordConfigured()) return false;
-  return postDiscord(DISCORD_WEBHOOK_URL, String("**[Smart Classroom]** ") + text);
+  return postDiscord(DISCORD_WEBHOOK_URL, String("**[Smart Classroom · Cloud]** ") + text);
 }
 
 // Every measured value in one code block, for the readings channel.
