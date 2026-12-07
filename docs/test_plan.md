@@ -33,7 +33,7 @@ How to watch: `pio device monitor` on COM5 (gateway) and COM3 (node), the web pa
 | B2 | Flame sensor at power-up with no flame | No false "FLAME" at boot | PASS 2026-12-05, after the DO polarity fix (`FLAME_DO_ACTIVE_LOW 0`) |
 | B3 | Press fan ON/OFF/AUTO quickly 10 times | No crash; the last command wins | PASS 2026-12-07 (manual, observed by the team) |
 | B4 | Gas around the AI threshold (p about 0.40) | No relay chatter: 3-vote filter and at least 30 s between switches | PASS 2026-12-07 (manual, observed by the team) |
-| B5 | Same alert repeats | Discord receives it at most once per 15 min per key (cooldown) | PASS 2026-12-07: flame alert sent 20:34:37; a second flame at 20:38:41 raised flame_events 9 -> 12 but sent no new Discord message (alert list unchanged). The send again after 15 min was not watched separately |
+| B5 | Same alert repeats: flame held for a long time (flickering), then a new flame after it was clear for 10 s | No time cooldown. One Discord alert per fire however long it burns; a new fire (DO clear >= 10 s first) alerts again at once | PASS 2026-12-07 (old 15 min cooldown rule: 2nd flame at 20:38:41 sent nothing). Rule then changed to once per fire, re-armed after 10 s clear; deployed to the gateway, not re-run separately |
 
 ## C. Failure conditions
 
@@ -97,7 +97,20 @@ Notes:
 - **Bug found by this test and fixed:** the first run (18:58-19:13) had only 7/16 Discord posts succeed (`SSL - Memory allocation failed`). The cause was a Discord HTTPS handshake running at the same time as a NETPIE REST handshake, next to the always-open MQTT/TLS link. A TLS mutex (`TlsLock`, `gateway/include/app.h`) now serialises HTTPS sessions. Min free heap went from 55 720 to 66 956 bytes and posts went to 17/17.
 - **Robustness seen during the run:** 4 short NETPIE REST read failures. Each time the AI switched to `input source: local ESP-NOW (cloud unavailable)` and back within 2-4 s, so the fan was never forced off. This is evidence for C1; the full 5-minute internet-off test was run later and passed (see C1).
 
-**24 h run:** TODO: paste the `tools/metrics.py summary` table here.
+**24 h run (2026-12-06 20:50 -> 2026-12-07 21:24, 24.6 h):** `tools/metrics.py cloud` polled the NETPIE shadow every 10 s from the PC (files `progress/metrics/20261206_2050_cloud.jsonl` and `20261207_0424_cloud.jsonl`; the PC logger was off 02:40-04:24, so 22.8 h were recorded, 8 135 polls). The failure tests (A9, C1-C7, C9, D5), firmware flashing and OTA all ran during this window, so it is a "system in use" run, not an idle one.
+
+| Metric | Whole run (22.8 h recorded) | Unattended window 05:12-14:57 (9.8 h, no one touching it) |
+|---|---|---|
+| System availability: fresh data in cloud | 94.5 % (5.8 h part) / 94.8 % (17 h part) | **99.89 %** (3 501 polls) |
+| Gateway reboots | 32 (see below) | **0** |
+| Wi-Fi / MQTT connected | mean 94.9 % / 94.7 % per boot (min 5.2 % = boot during the hotspot-off tests) | **100 % / 100 %** |
+| Node -> gateway PDR, out-01 rx/(rx+gaps) | 100 % (9 972/9 972 and 30 778/30 778), 4 duplicates (ACK lost, resent) | 100 % (17 607/17 607), 0 duplicates |
+| Cloud publishes ok / failed / flushed from buffer | 3 884/0/22 and 11 946/74/171 | 6 946/1/1 |
+| End-to-end latency sensor -> ESP-NOW -> gateway -> NETPIE -> dashboard | mean 2.2-2.5 s, min 0.13 s, max 50 s (max = reconnect after an outage test) | mean **2.16 s**, min 0.13 s, max 11.1 s (3 492 samples) |
+| Cloud round trip publish -> NETPIE -> read back | mean 1.2-1.5 s, min 0.10 s, max 48 s | mean 1.13 s, min 0.10 s, max 9.1 s |
+| Lowest free heap | 45 292 bytes | - |
+
+Reboots during the run (boot counter 150 -> 208): almost all are deliberate. They are USB flashing and OTA of new firmware during development (night of 6-7 Dec and 15:00-16:40), unplug/power-loss tests on the shared power bank (A9, C5, C9: every board reboots), the reset button, and the C2 reboot storm (boots 187-201, `reset_reason` 6, task WDT on the core 0 idle task, fixed the same evening). Boot 172 (05:10) and boot 207 (20:32) happened when the charger was plugged into the power bank: the bank cuts its output for a moment while it switches to pass-through charging. Boot 207 reported `reset_reason` 4 (panic) rather than brownout, so the supply dip probably crashed the CPU before the brownout detector tripped. Both recovered by themselves within about 15 s. After the C2 fix (boot 202 on) no reboot came from the firmware itself.
 The run is split into two files: `20261206_2050_cloud.jsonl` (20:50-02:40) and `20261207_0424_cloud.jsonl` (from 04:24). The first logger froze at 02:40 (console window paused) and was restarted hidden; NETPIE Feed still holds the 02:40-04:24 data (one point per 5 s).
 Events during the run: OTA of all boards on 2026-12-07 01:13-01:15 (multi-node update), gateway moved between USB and power bank 01:30-02:45 (`boots` 152 -> 171, each a deliberate re-plug or reset), out-02 supply problem (C8).
 Note on the "stale" samples around 01:17-01:33: the gateway's `uptime_s` kept counting in the shadow, so the gateway was running; the logger's REST reads returned old shadow data. Do not count that window as gateway downtime.
