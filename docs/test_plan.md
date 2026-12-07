@@ -33,7 +33,7 @@ How to watch: `pio device monitor` on COM5 (gateway) and COM3 (node), the web pa
 | B2 | Flame sensor at power-up with no flame | No false "FLAME" at boot | PASS 2026-12-05, after the DO polarity fix (`FLAME_DO_ACTIVE_LOW 0`) |
 | B3 | Press fan ON/OFF/AUTO quickly 10 times | No crash; the last command wins | PASS 2026-12-07 (manual, observed by the team) |
 | B4 | Gas around the AI threshold (p about 0.40) | No relay chatter: 3-vote filter and at least 30 s between switches | PASS 2026-12-07 (manual, observed by the team) |
-| B5 | Same alert repeats | Discord receives it at most once per 15 min per key (cooldown) | TODO |
+| B5 | Same alert repeats | Discord receives it at most once per 15 min per key (cooldown) | PASS 2026-12-07: flame alert sent 20:34:37; a second flame at 20:38:41 raised flame_events 9 -> 12 but sent no new Discord message (alert list unchanged). The send again after 15 min was not watched separately |
 
 ## C. Failure conditions
 
