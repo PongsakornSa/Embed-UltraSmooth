@@ -163,3 +163,6 @@ dialog input {
   .value b { font-size: 22px; }
   #updated { display: none; }
 }
+
+.tile:hover { border-color: var(--accent); }
+
