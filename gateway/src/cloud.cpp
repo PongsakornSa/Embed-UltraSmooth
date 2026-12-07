@@ -11,6 +11,7 @@
 #include <time.h>
 #include <stdarg.h>
 #include <esp_heap_caps.h>
+#include "web_metrics.h"
 
 #if __has_include("secrets.h")
 #include "secrets.h"
@@ -346,6 +347,14 @@ static String buildSnapshot() {
   d["mqtt_pct"] = serialized(String(metricMqttPct, 2));
   if (webCloudLatencyMs()) d["cloud_latency_ms"] = webCloudLatencyMs();
   if (webE2eLatencyMs()) d["e2e_latency_ms"] = webE2eLatencyMs();
+
+  // Same values as published, kept in RAM so the dashboard's short ranges need no TLS.
+  float sample[WEB_METRIC_COUNT];
+  for (size_t i = 0; i < WEB_METRIC_COUNT; ++i) {
+    JsonVariantConst v = d[WEB_METRICS[i].field];
+    sample[i] = v.is<double>() ? v.as<float>() : NAN;
+  }
+  webRecordSample((uint32_t)time(nullptr), sample);
 
   String s;
   serializeJson(doc, s);

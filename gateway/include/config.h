@@ -77,6 +77,8 @@
 #define SENSOR_PERIOD_MS 5000
 #define PUBLISH_PERIOD_MS 5000  // publish the latest snapshot every 5 s
 #define WEB_SHADOW_POLL_MS 2000 // read NETPIE shadow every 2 s
+#define WEB_RAM_HISTORY_SLOTS 180 // 15 min of 5 s snapshots kept in RAM for the dashboard (~5 KB)
+#define WEB_TLS_MIN_BLOCK 20000 // skip dashboard HTTPS reads below this largest free block (TLS needs ~16 KB in one piece)
 // Node -> gateway one-way ESP-NOW time, = half the ACK round trip measured by the
 // node ([stats] rtt avg 6.6-7.4 ms on 2026-12-06). Added to the sensor -> dashboard latency.
 #define ESPNOW_ONEWAY_MS 4

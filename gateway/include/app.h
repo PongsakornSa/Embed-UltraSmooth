@@ -182,6 +182,7 @@ void webFanSummary(char *buf, size_t n); // fan + AI lines for the Discord readi
 uint32_t webE2eLatencyMs();   // sensor -> dashboard latency of the last new packet, 0 = none yet
 uint32_t webCloudLatencyMs(); // last publish -> NETPIE -> read-back time, 0 = none yet
 bool webLightPct(uint8_t &pct); // latest LDR brightness 0..100, false before first sample
+void webRecordSample(uint32_t epochS, const float *values); // one value per WEB_METRICS entry, NAN = none
 void webPoll(); // local HTTP dashboard, serviced by the Arduino loop task
 
 void webCloudRefresh(); // read NETPIE REST shadow; called only by cloudTask

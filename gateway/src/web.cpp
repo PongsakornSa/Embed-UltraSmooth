@@ -8,6 +8,7 @@
 #include <Preferences.h>
 #include <Update.h>
 #include <time.h>
+#include <esp_heap_caps.h>
 #include "web_page.h"
 #include "web_metrics.h"
 #include "gas_fan_model.h"
@@ -346,12 +347,26 @@ uint32_t webCloudLatencyMs() { return lastCloudLatencyMs; }
 static volatile uint32_t lastE2eLatencyMs = 0;
 uint32_t webE2eLatencyMs() { return lastE2eLatencyMs; }
 
+// Dashboard reads are optional: when the heap is too fragmented for a TLS
+// handshake, skip the round instead of opening a session that will fail.
+static bool tlsHeapOk(const char *what) {
+  size_t block = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
+  if (block >= WEB_TLS_MIN_BLOCK) return true;
+  static uint32_t lastLog = 0;
+  if (millis() - lastLog > 30000) {
+    lastLog = millis();
+    Serial.printf("[web] skip %s: largest free block %u < %u\n", what, (unsigned)block, (unsigned)WEB_TLS_MIN_BLOCK);
+  }
+  return false;
+}
+
 // Called only by webDataTask: blocking HTTPS never stalls the HTTP server loop.
 void webCloudRefresh() {
   static uint32_t lastTry = 0;
   uint32_t now = millis();
   if (now - lastTry < WEB_SHADOW_POLL_MS) return;
   lastTry = now;
+  if (WiFi.status() == WL_CONNECTED && !tlsHeapOk("shadow read")) return; // keep the last good shadow
   int status = 0;
   bool ok = false;
   String body;
@@ -449,6 +464,7 @@ void webHistoryRefresh() {
     }
   }
   if (slot < 0) return;
+  if (WiFi.status() == WL_CONNECTED && !tlsHeapOk("feed query")) return; // slot stays pending
   int range = slot % HISTORY_RANGE_COUNT;
   const WebMetric &spec = WEB_METRICS[slot / HISTORY_RANGE_COUNT];
   JsonDocument result;
@@ -544,7 +560,7 @@ void webHistoryRefresh() {
         if ((int)i != slot && !historyCache[i].body.isEmpty() &&
             (oldest < 0 || millis() - historyCache[i].storedAt > millis() - historyCache[oldest].storedAt)) oldest = i;
       }
-      if (bytes <= 24000 || oldest < 0) break;
+      if (bytes <= 12000 || oldest < 0) break;
       historyCache[oldest].body = "";
     }
   }
@@ -562,6 +578,75 @@ void webDataTask(void *) {
     webHistoryRefresh();
     vTaskDelay(pdMS_TO_TICKS(50));
   }
+}
+
+// ---- RAM history: last WEB_RAM_HISTORY_SLOTS snapshots (5 s apart) ----
+// Short dashboard ranges are served from here, so they need no TLS session.
+struct RamSample { uint32_t epochS; float v[WEB_METRIC_COUNT]; };
+static RamSample ramHistory[WEB_RAM_HISTORY_SLOTS];
+static size_t ramHead = 0, ramCount = 0;
+static portMUX_TYPE ramMux = portMUX_INITIALIZER_UNLOCKED;
+
+void webRecordSample(uint32_t epochS, const float *values) {
+  if (epochS < 1600000000U) return; // no NTP time yet
+  portENTER_CRITICAL(&ramMux);
+  RamSample &r = ramHistory[(ramHead + ramCount) % WEB_RAM_HISTORY_SLOTS];
+  r.epochS = epochS;
+  for (size_t i = 0; i < WEB_METRIC_COUNT; ++i) r.v[i] = values[i];
+  if (ramCount < WEB_RAM_HISTORY_SLOTS) ramCount++;
+  else ramHead = (ramHead + 1) % WEB_RAM_HISTORY_SLOTS;
+  portEXIT_CRITICAL(&ramMux);
+}
+
+// Newest finite RAM value of one metric; false when none.
+static bool ramLatest(size_t metricIndex, double &value, uint32_t &epochS) {
+  bool found = false;
+  portENTER_CRITICAL(&ramMux);
+  for (size_t k = ramCount; k-- > 0;) {
+    const RamSample &r = ramHistory[(ramHead + k) % WEB_RAM_HISTORY_SLOTS];
+    if (isfinite(r.v[metricIndex])) { value = r.v[metricIndex]; epochS = r.epochS; found = true; break; }
+  }
+  portEXIT_CRITICAL(&ramMux);
+  return found;
+}
+
+static void sendRamHistory(int metricIndex, int range, uint64_t startMs, uint64_t endMs) {
+  static uint32_t ts[WEB_RAM_HISTORY_SLOTS]; // static: keeps ~1.4 KB off the loop task stack
+  static float vals[WEB_RAM_HISTORY_SLOTS];
+  size_t n = 0;
+  const WebMetric &spec = WEB_METRICS[metricIndex];
+  portENTER_CRITICAL(&ramMux);
+  for (size_t k = 0; k < ramCount; ++k) {
+    const RamSample &r = ramHistory[(ramHead + k) % WEB_RAM_HISTORY_SLOTS];
+    uint64_t t = (uint64_t)r.epochS * 1000ULL;
+    float v = r.v[metricIndex];
+    if (t < startMs || t > endMs || !isfinite(v) || v < spec.min || v > spec.max) continue;
+    ts[n] = r.epochS;
+    vals[n] = v;
+    n++;
+  }
+  portEXIT_CRITICAL(&ramMux);
+  JsonDocument result;
+  result["metric"] = spec.id;
+  result["field"] = spec.field;
+  result["source"] = "gateway-ram";
+  result["hours"] = historyHours[range];
+  result["aggregation"] = "raw";
+  result["start_ms"] = startMs;
+  result["end_ms"] = endMs;
+  result["next_after"] = nullptr;
+  result["state"] = "ready";
+  result["http"] = 200;
+  JsonArray points = result["points"].to<JsonArray>();
+  for (size_t k = 0; k < n; ++k) {
+    JsonArray point = points.add<JsonArray>();
+    point.add((uint64_t)ts[k] * 1000ULL);
+    point.add(vals[k]);
+  }
+  String body;
+  serializeJson(result, body);
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(200, "application/json; charset=utf-8", body);
 }
 
 static void historyResponse() {
@@ -605,6 +690,11 @@ static void historyResponse() {
     server.send(400, "application/json", "{\"error\":\"invalid time window\"}");
     return;
   }
+  if (range <= 1) { // 5 min and 15 min: answer from RAM, no TLS session
+    if (!absolute) { endMs = nowMs; startMs = endMs - rangeMs; }
+    sendRamHistory(metricIndex, range, startMs, endMs);
+    return;
+  }
   String body;
   {
     Lock l;
@@ -616,7 +706,12 @@ static void historyResponse() {
       } else { endMs = nowMs; startMs = endMs - rangeMs; }
     }
     bool matches = cache.startMs == startMs && cache.endMs == endMs;
-    if (matches && !cache.body.isEmpty() && millis() - cache.storedAt < ttl) body = cache.body;
+    if (matches && !cache.body.isEmpty() && millis() - cache.storedAt < ttl) {
+      body = cache.body;
+      // The page never asks for the same after/until window twice: free the copy now
+      // instead of holding up to 24 KB of heap that TLS and Wi-Fi need.
+      if (absolute) cache.body = String();
+    }
     else {
       cache.startMs = startMs; cache.endMs = endMs; cache.body = "";
       historyPending |= 1ULL << slot;
@@ -864,6 +959,14 @@ static void statusResponse() {
       value = feedValue.value;
       sampleMs = feedValue.timestampMs;
     }
+    // Shadow reads are skipped when the heap is low: the snapshot kept in RAM is newer.
+    double ramValue;
+    uint32_t ramEpoch;
+    if (ramLatest(i, ramValue, ramEpoch) && (!hasValue || !sampleMs || (uint64_t)ramEpoch * 1000ULL > sampleMs)) {
+      hasValue = true;
+      value = ramValue;
+      sampleMs = (uint64_t)ramEpoch * 1000ULL;
+    }
     if (hasValue) {
       measurements[metric.id] = value;
       if (nowMs && sampleMs && sampleMs <= nowMs + 5000ULL) {
@@ -874,6 +977,7 @@ static void statusResponse() {
   }
   d["mq135_raw"] = measurements["mq135"];
   d["sample_age_s"] = ages["mq135"];
+  if (!nodeFresh && !measurements["mq135"].isNull() && (ages["mq135"] | 999U) < 45) d["node_online"] = true; // fresh RAM sample
   d["temperature"] = measurements["temperature"];
   d["humidity"] = measurements["humidity"];
   JsonVariantConst modelTemp = measurements["temperature"];
@@ -930,6 +1034,7 @@ static void statusResponse() {
     d["nodes_online"] = online;
   }
   d["mqtt_connected"] = cloudOk;
+  if (cloudOk) d["netpie_connected"] = true; // publishing over MQTT/TLS works even when the REST read is skipped
   d["ip"] = WiFi.localIP().toString();
   d["rssi"] = WiFi.RSSI();
   d["uptime_s"] = millis() / 1000;
