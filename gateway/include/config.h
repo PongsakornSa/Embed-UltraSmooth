@@ -38,6 +38,7 @@
 #define LIGHT_INVERT 1        // most LDR modules: brighter light = lower voltage
 #define FLAME_PERIOD_MS 1000  // AO sampled at least this often even without an edge
 #define FLAME_DEBOUNCE_MS 50
+#define FLAME_REARM_MS 10000 // a new flame alert only after DO stayed clear this long (flicker = one fire)
 
 // ---- LEDC (PWM) channels: different timers so frequencies do not clash ----
 #define LEDC_CH_SERVO 0       // timer 0, 50 Hz
@@ -82,7 +83,6 @@
 #define METRICS_PERIOD_MS 60000UL // [metrics] serial line for the test plan
 #define AI_PERIOD_MS 60000
 #define LOG_PERIOD_MS 60000                 // Serial LOG line (AI training data)
-#define ALERT_COOLDOWN_MS (15UL * 60 * 1000)
 #define ALERT_RETRY_MS 30000UL // failed Discord alert: retry every 30 s ...
 #define ALERT_RETRIES 5       // ... up to 5 more times, then drop it
 #define ALERT_RETRY_URGENT_MS 2000UL // fire alert: retry every 2 s ...

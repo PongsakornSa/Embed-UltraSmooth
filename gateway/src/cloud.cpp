@@ -33,7 +33,6 @@ static PubSubClient mqtt(tlsClient);
 
 // ------------------------------------------------------------------ alerts
 static portMUX_TYPE alertMux = portMUX_INITIALIZER_UNLOCKED;
-static struct { char key[16]; uint32_t lastMs; } cooldown[16];
 // Last alerts for the web page (newest first) and the Discord link state.
 struct AlertRecord { char kind[16]; char text[160]; uint32_t at; bool sent; };
 static AlertRecord recentAlerts[5];
@@ -43,27 +42,10 @@ static int8_t discordState = -1; // -1 unknown, 0 last send failed, 1 last send 
 // Alerts that must reach people as fast as possible (fire).
 static bool alertUrgent(const char *key) { return strcmp(key, "flame") == 0; }
 
+// No time cooldown: every call is sent. Each source raises an alert once per event
+// (flame start, node going offline, AI switching the fan on, E-stop), so a long-lasting
+// condition does not repeat it.
 void raiseAlert(const char *key, const char *fmt, ...) {
-  uint32_t now = millis();
-  bool send = false;
-  portENTER_CRITICAL(&alertMux);
-  int slot = -1, freeSlot = -1;
-  for (int i = 0; i < 16; i++) {
-    if (cooldown[i].key[0] == 0) { if (freeSlot < 0) freeSlot = i; continue; }
-    if (strncmp(cooldown[i].key, key, 15) == 0) { slot = i; break; }
-  }
-  if (slot < 0 && freeSlot >= 0) {
-    slot = freeSlot;
-    strncpy(cooldown[slot].key, key, 15);
-    cooldown[slot].lastMs = 0;
-  }
-  if (slot >= 0 && (cooldown[slot].lastMs == 0 || now - cooldown[slot].lastMs > ALERT_COOLDOWN_MS)) {
-    cooldown[slot].lastMs = now;
-    send = true;
-  }
-  portEXIT_CRITICAL(&alertMux);
-  if (!send) return;
-
   AlertMsg m;
   strncpy(m.key, key, sizeof(m.key) - 1);
   m.key[sizeof(m.key) - 1] = 0;
@@ -213,7 +195,6 @@ void alertsStatus(JsonDocument &d) {
   if (state < 0) d["discord_ok"] = nullptr;
   else d["discord_ok"] = state == 1;
   d["discord_configured"] = discordConfigured();
-  d["discord_cooldown_s"] = ALERT_COOLDOWN_MS / 1000;
   d["discord_last_code"] = discordLastCode;
   d["heap_max_block"] = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
 }

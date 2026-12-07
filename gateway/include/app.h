@@ -143,7 +143,7 @@ struct TlsLock {
 };
 
 struct AlertMsg { char key[16]; char text[160]; };
-void raiseAlert(const char *key, const char *fmt, ...); // with per-key cooldown
+void raiseAlert(const char *key, const char *fmt, ...); // sent every call: callers raise once per event
 
 // Helper: best real (non-simulated) outdoor node that is online, or nullptr.
 // Call with gMutex held.

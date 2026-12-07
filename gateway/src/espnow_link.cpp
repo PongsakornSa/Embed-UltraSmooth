@@ -62,10 +62,11 @@ void nodesRegisterExpected() {
   for (const char *id : kExpected) findOrAddNode(id);
 }
 
-// Raise a Discord alert for every node that has gone silent. A node never heard since
-// boot counts from boot. controlTask does this in the full build; the web-only build
-// calls this from cloudTask. Call with gMutex NOT held.
+// Raise a Discord alert once when a node goes silent; it re-arms when the node is heard
+// again. A node never heard since boot counts from boot. controlTask does this in the
+// full build; the web-only build calls this from cloudTask. Call with gMutex NOT held.
 void nodesCheckOffline() {
+  static bool alerted[MAX_NODES] = {};
   char ids[MAX_NODES][NODE_ID_LEN];
   uint32_t silentS[MAX_NODES];
   int count = 0;
@@ -74,7 +75,9 @@ void nodesCheckOffline() {
     const uint32_t now = millis();
     for (int i = 0; i < g.nodeCount; i++) {
       const NodeState &n = g.nodes[i];
-      if (now - n.lastSeenMs <= NODE_OFFLINE_MS) continue;
+      if (now - n.lastSeenMs <= NODE_OFFLINE_MS) { alerted[i] = false; continue; }
+      if (alerted[i]) continue;
+      alerted[i] = true;
       strncpy(ids[count], n.id, NODE_ID_LEN);
       silentS[count++] = (now - n.lastSeenMs) / 1000;
     }

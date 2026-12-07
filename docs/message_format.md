@@ -56,7 +56,7 @@ Topic `@msg/cmd`:
 
 ## 4. Alerts
 
-Topic `@msg/alert` (plain text) + Telegram message. 15 min cooldown per alert type.
+Topic `@msg/alert` (plain text) + Telegram message. No time cooldown: each alert is sent once per event (flame start after 10 s clear, node going offline, AI fan ON, E-stop), so a long-lasting condition is not repeated.
 
 ## 5. Serial log (AI training data)
 

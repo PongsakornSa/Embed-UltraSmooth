@@ -27,6 +27,10 @@ static uint16_t readFlameAo() {
 
 void flameTask(void *) {
   uint32_t lastLogMs = 0;
+  // One alert per fire: a flickering flame toggles DO many times (B1: 14 edges in 1 min).
+  // The alarm re-arms only after DO has stayed clear for FLAME_REARM_MS.
+  bool alarmed = false;
+  uint32_t clearSinceMs = millis();
   for (;;) {
     bool edge = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(FLAME_PERIOD_MS)) > 0;
     if (edge) vTaskDelay(pdMS_TO_TICKS(FLAME_DEBOUNCE_MS)); // let the comparator settle
@@ -53,7 +57,15 @@ void flameTask(void *) {
     if (changed) {
       Serial.printf("[flame] %s (AO=%u, events=%lu)\n", detected ? "FLAME DETECTED" : "clear", raw,
                     (unsigned long)events);
-      if (detected) raiseAlert("flame", "Flame sensor triggered at the gateway (AO=%u)", raw);
+      if (detected && !alarmed) {
+        alarmed = true;
+        raiseAlert("flame", "Flame sensor triggered at the gateway (AO=%u)", raw);
+      }
+      if (!detected) clearSinceMs = millis();
+    }
+    if (alarmed && !detected && millis() - clearSinceMs >= FLAME_REARM_MS) {
+      alarmed = false;
+      Serial.println("[flame] clear, alarm re-armed");
     }
     if (millis() - lastLogMs >= 10000) {
       lastLogMs = millis();

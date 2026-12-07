@@ -198,7 +198,7 @@ footer{padding-top:12px;border-top:1px solid rgba(167,170,161,.14);font-size:10.
     <section class="panel alerts" aria-labelledby="alerts-title">
       <div class="panel-head"><h2 id="alerts-title">เหตุการณ์ล่าสุด</h2><span id="discord-state" class="chip chip-unknown">รอข้อมูล</span></div>
       <ul id="alerts-list" class="alerts-list"><li class="muted small">ยังไม่มีเหตุการณ์</li></ul>
-      <p id="alerts-meta" class="muted small">Discord webhook · cooldown</p>
+      <p id="alerts-meta" class="muted small">Discord webhook</p>
     </section>
     <section class="panel nodes" aria-labelledby="nodes-title">
       <div class="panel-head"><h2 id="nodes-title">โหนดทั้งหมด</h2><span id="nodes-count" class="chip chip-unknown">รอข้อมูล</span></div>
@@ -357,7 +357,7 @@ function renderAlerts(d){
  const ok=d?.discord_ok;
  el('discord-state').textContent=ok==null?'รอข้อมูล':ok?'พร้อม':'ผิดพลาด';
  el('discord-state').className='chip chip-'+(ok==null?'unknown':ok?'good':'bad');
- el('alerts-meta').textContent=d?.discord_cooldown_s?('cooldown '+d.discord_cooldown_s+' วินาที'):'Discord webhook';
+ el('alerts-meta').textContent='Discord webhook';
 }
 const VERDICT_ORDER=['bad','warn','stale','unknown','good'];
 function renderVerdict(d){
