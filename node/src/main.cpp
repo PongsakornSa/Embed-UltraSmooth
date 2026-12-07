@@ -400,6 +400,7 @@ void setup() {
   Serial.begin(115200);
   pinMode(PIN_LED, OUTPUT);
   dht22.begin();
+  Serial.printf("[node] %s boot OK (fw by Tun)\n", NODE_ID);
   Serial.printf("[node] %s sensors: DHT22=%d MQ=%d KY-037=%d\n", NODE_ID, HAS_DHT, HAS_MQ, HAS_SOUND);
   if (USE_PMS) pms.begin(Serial2, PIN_PMS_RX, PIN_PMS_TX);
   else Serial.println("[node] PMS5003 disabled (USE_PMS 0)");
