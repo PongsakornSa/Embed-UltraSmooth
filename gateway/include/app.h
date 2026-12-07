@@ -155,11 +155,16 @@ void nodesRegisterExpected(); // setup(): list EXPECTED_NODES as offline until h
 void nodesCheckOffline();     // Discord alert per silent node; call without gMutex
 
 // Software watchdog for tasks that block on network I/O (too long for the 10 s task WDT).
-// Each task calls taskHeartbeat() every loop; a 1 s esp_timer (its own task, so it runs
-// even when the Arduino loop is stuck) reboots the board when one has been silent for
-// TASK_STALL_MS.
+// Each task calls taskHeartbeat() every loop; watchdogTask (main.cpp, core 1, top
+// priority) reboots the board when one has been silent for TASK_STALL_MS or no snapshot
+// reached NETPIE for HEALTH_REBOOT_MS.
 enum HeartbeatId : uint8_t { HB_CLOUD, HB_NODE, HB_WEBDATA, HB_LOOP, HB_COUNT };
 void taskHeartbeat(HeartbeatId id);
+// Codes for "reboot_why" in the shadow (0 = not one of ours).
+enum RebootWhy : uint32_t { REBOOT_TASK_CLOUD = 1, REBOOT_TASK_NODE, REBOOT_TASK_WEBDATA, REBOOT_TASK_LOOP,
+                            REBOOT_HEALTH = 10, REBOOT_WIFI = 11, REBOOT_MQTT = 12 };
+void markReboot(uint32_t why);
+extern uint32_t gLastRebootWhy;
 
 // ------------------------------------------------------------------ modules
 void inputsBegin();      void inputTask(void *);

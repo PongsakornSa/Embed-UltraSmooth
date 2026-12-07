@@ -83,6 +83,10 @@
 #define AI_PERIOD_MS 60000
 #define LOG_PERIOD_MS 60000                 // Serial LOG line (AI training data)
 #define ALERT_COOLDOWN_MS (15UL * 60 * 1000)
+#define ALERT_RETRY_MS 30000UL // failed Discord alert: retry every 30 s ...
+#define ALERT_RETRIES 5       // ... up to 5 more times, then drop it
+#define ALERT_RETRY_URGENT_MS 2000UL // fire alert: retry every 2 s ...
+#define ALERT_RETRIES_URGENT 30      // ... for about 1 min
 #define DEBOUNCE_MS 60
 
 // ---- Cloud (NETPIE 2020) ----
@@ -95,6 +99,7 @@
 
 // ---- Store-and-forward buffer (LittleFS) ----
 #define BUFFER_FILE "/buffer.jsonl"
+#define BUFFER_TMP_FILE "/buffer.tmp" // rest of the buffer while flushing
 #define BUFFER_MAX_BYTES (256 * 1024)
 #define BUFFER_FLUSH_PER_LOOP 20
 
@@ -108,4 +113,6 @@
 // Longer than the slowest blocking call (TLS connect, Discord post, OTA chunk).
 #define TASK_STALL_MS 90000UL
 #define WIFI_REBOOT_MS (3UL * 60 * 1000) // Wi-Fi not back after this long = reboot
+#define MQTT_REBOOT_MS (3UL * 60 * 1000) // Wi-Fi up but MQTT down this long = reboot
+#define HEALTH_REBOOT_MS (5UL * 60 * 1000) // no snapshot reached NETPIE this long, any cause = reboot
 #define USE_OLED 1

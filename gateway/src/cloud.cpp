@@ -10,6 +10,7 @@
 #include <LittleFS.h>
 #include <time.h>
 #include <stdarg.h>
+#include <esp_heap_caps.h>
 
 #if __has_include("secrets.h")
 #include "secrets.h"
@@ -38,6 +39,9 @@ struct AlertRecord { char kind[16]; char text[160]; uint32_t at; bool sent; };
 static AlertRecord recentAlerts[5];
 static uint8_t recentCount = 0;
 static int8_t discordState = -1; // -1 unknown, 0 last send failed, 1 last send OK
+
+// Alerts that must reach people as fast as possible (fire).
+static bool alertUrgent(const char *key) { return strcmp(key, "flame") == 0; }
 
 void raiseAlert(const char *key, const char *fmt, ...) {
   uint32_t now = millis();
@@ -68,7 +72,9 @@ void raiseAlert(const char *key, const char *fmt, ...) {
   vsnprintf(m.text, sizeof(m.text), fmt, ap);
   va_end(ap);
   Serial.printf("[alert] %s\n", m.text);
-  xQueueSend(qAlerts, &m, 0); // dropped if the queue is full
+  // Fire jumps the queue: it is sent before any alert already waiting.
+  if (alertUrgent(m.key)) xQueueSendToFront(qAlerts, &m, 0);
+  else xQueueSend(qAlerts, &m, 0); // dropped if the queue is full
 }
 
 static bool sendTelegram(const char *text) {
@@ -94,9 +100,13 @@ static bool sendTelegram(const char *text) {
 static bool discordConfigured() { return strncmp(DISCORD_WEBHOOK_URL, "https://", 8) == 0; }
 static bool readingsConfigured() { return strncmp(DISCORD_READINGS_URL, "https://", 8) == 0; }
 
+// Last Discord result for /api/status: HTTP code, or <0 = HTTPClient error
+// (-1 connect/TLS failed, e.g. no heap block big enough for a handshake), -100 = TLS lock busy.
+static volatile int discordLastCode = 0;
+
 static bool postDiscord(const char *url, const String &content) {
   TlsLock tls; // declared first: released after dc has freed its TLS buffers
-  if (!tls.ok) { Serial.println("[discord] TLS busy, skipped"); return false; }
+  if (!tls.ok) { discordLastCode = -100; Serial.println("[discord] TLS busy, skipped"); return false; }
   WiFiClientSecure dc;
   dc.setInsecure(); // encrypted; certificate not pinned (same policy as Telegram)
   dc.setHandshakeTimeout(5);
@@ -112,6 +122,7 @@ static bool postDiscord(const char *url, const String &content) {
   serializeJson(doc, body);
   int code = http.POST(body);
   http.end();
+  discordLastCode = code;
   Serial.printf("[discord] HTTP %d\n", code);
   return code == 204 || code == 200; // webhooks answer 204 No Content
 }
@@ -162,7 +173,8 @@ static String buildReadingsText() {
 }
 
 // Sends to every configured channel and remembers the result for the web page.
-static void deliverAlert(const char *key, const char *text) {
+// Returns false when no channel took it, so the caller can retry.
+static bool deliverAlert(const char *key, const char *text) {
   const bool discordOk = sendDiscord(text);
   const bool telegramOk = sendTelegram(text);
   portENTER_CRITICAL(&alertMux);
@@ -174,8 +186,10 @@ static void deliverAlert(const char *key, const char *text) {
   time_t now = time(nullptr);
   r.at = now > 1600000000 ? (uint32_t)now : 0;
   r.sent = discordOk || telegramOk;
+  const bool sent = r.sent;
   if (recentCount < 5) recentCount++;
   portEXIT_CRITICAL(&alertMux);
+  return sent;
 }
 
 // Called by the web server for /api/status.
@@ -200,6 +214,8 @@ void alertsStatus(JsonDocument &d) {
   else d["discord_ok"] = state == 1;
   d["discord_configured"] = discordConfigured();
   d["discord_cooldown_s"] = ALERT_COOLDOWN_MS / 1000;
+  d["discord_last_code"] = discordLastCode;
+  d["heap_max_block"] = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
 }
 
 // ------------------------------------------------------------------ snapshot
@@ -256,15 +272,19 @@ static String buildSnapshot() {
       d["mq135_raw"] = mq->last.smoke_raw;
       d["mq135_online"] = 1;
       d["rx_ms"] = mq->lastSeenMs; // gateway clock at packet arrival (e2e latency)
-      if (mq->last.sensor_flags & SF_SHT) {
-        if (isfinite(mq->last.temp_c)) {
-          d["mq135_temp"] = mq->last.temp_c;
-          d["temperature_c"] = mq->last.temp_c;
-          time_t now = time(nullptr);
-          if (now > 1600000000) d["temperature_c_ts"] = (uint32_t)now - ageMs / 1000;
-        }
-        if (isfinite(mq->last.rh)) d["mq135_rh"] = mq->last.rh;
+      // NETPIE merges shadow keys: a key we stop sending keeps its old value. So a missing
+      // DHT22 is sent as explicit null, or the AI would keep using the last good reading.
+      const bool shtOk = mq->last.sensor_flags & SF_SHT;
+      if (shtOk && isfinite(mq->last.temp_c)) {
+        d["mq135_temp"] = mq->last.temp_c;
+        d["temperature_c"] = mq->last.temp_c;
+        time_t now = time(nullptr);
+        if (now > 1600000000) d["temperature_c_ts"] = (uint32_t)now - ageMs / 1000;
+      } else {
+        d["mq135_temp"] = nullptr;
       }
+      if (shtOk && isfinite(mq->last.rh)) d["mq135_rh"] = mq->last.rh;
+      else d["mq135_rh"] = nullptr;
       if (mq->last.sensor_flags & SF_PMS) {
         if (isfinite(mq->last.pm25)) d["mq135_pm25"] = mq->last.pm25;
         if (isfinite(mq->last.pm10)) d["mq135_pm10"] = mq->last.pm10;
@@ -329,12 +349,18 @@ static String buildSnapshot() {
   d["nodes_online"] = online;
   d["uptime_s"] = millis() / 1000;
   d["boots"] = g.stats.bootCount;
+  // Why the last boot happened (esp_reset_reason_t): 1 power-on, 3 software (our
+  // watchdogs / OTA), 4 panic, 5-7 watchdog, 9 brownout. Lets a reboot storm be
+  // explained from the shadow history without a USB cable.
+  d["reset_reason"] = (int)esp_reset_reason();
+  d["reboot_why"] = gLastRebootWhy; // which of our watchdogs, see RebootWhy in app.h
   d["heap"] = ESP.getFreeHeap();
   d["buffered"] = g.stats.buffered;
   d["flushed"] = g.stats.flushed;
   d["pub_ok"] = g.stats.published;
   d["pub_fail"] = g.stats.publishFailed;
   d["heap_min"] = ESP.getMinFreeHeap();
+  d["heap_max_block"] = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
   d["wifi_pct"] = serialized(String(metricWifiPct, 2));
   d["mqtt_pct"] = serialized(String(metricMqttPct, 2));
   if (webCloudLatencyMs()) d["cloud_latency_ms"] = webCloudLatencyMs();
@@ -374,14 +400,36 @@ static bool bufferFlush() {
     sent++;
     mqtt.loop();
   }
-  String rest = failed + f.readString(); // everything not yet published
+  // Keep what is not yet published. Copied file-to-file in small chunks: building the
+  // rest as one String (~1 KB per record) failed on low heap after an outage and the
+  // empty result deleted the unsent records (35 failed publishes, only 20 flushed).
+  bool empty = failed.isEmpty() && !f.available();
+  bool kept = true;
+  if (!empty) {
+    File w = LittleFS.open(BUFFER_TMP_FILE, FILE_WRITE);
+    if (w) {
+      w.print(failed);
+      uint8_t chunk[256];
+      while (f.available()) {
+        const size_t n = f.read(chunk, sizeof(chunk));
+        if (n == 0 || w.write(chunk, n) != n) { kept = false; break; }
+      }
+      w.close();
+    } else {
+      kept = false;
+    }
+  }
   f.close();
-  bool empty = rest.isEmpty();
   if (empty) {
     LittleFS.remove(BUFFER_FILE);
+  } else if (kept) {
+    LittleFS.remove(BUFFER_FILE);
+    LittleFS.rename(BUFFER_TMP_FILE, BUFFER_FILE);
   } else {
-    File w = LittleFS.open(BUFFER_FILE, FILE_WRITE);
-    if (w) { w.print(rest); w.close(); }
+    // Could not copy: leave the buffer as it was (records already sent may go out
+    // twice, which is better than losing the unsent ones).
+    LittleFS.remove(BUFFER_TMP_FILE);
+    sent = 0;
   }
   Lock l;
   g.stats.flushed += sent;
@@ -417,7 +465,9 @@ static bool mqttConnect() {
   mqtt.setServer(MQTT_HOST, MQTT_PORT_TLS);
   mqtt.setCallback(onMqtt);
   mqtt.setBufferSize(1536);
-  mqtt.setKeepAlive(30);
+  // 10 s (was 30): a dead link is noticed in ~15-20 s instead of ~70 s. Until then
+  // publish() still returns true, so those snapshots never reach the buffer.
+  mqtt.setKeepAlive(10);
   if (!mqtt.connect(NETPIE_CLIENT_ID, NETPIE_TOKEN, NETPIE_SECRET)) {
     Serial.printf("[cloud] MQTT connect failed, state=%d\n", mqtt.state());
     return false;
@@ -458,7 +508,7 @@ void cloudTask(void *) {
   configTzTime("ICT-7", "pool.ntp.org", "time.google.com");
 
   bool otaStarted = false, bootAlertSent = false;
-  uint32_t lastPublish = 0, lastMqttTry = 0, wifiLostSince = 0, wifiDownSince = 0;
+  uint32_t lastPublish = 0, lastMqttTry = 0, wifiLostSince = 0, wifiDownSince = 0, mqttDownSince = 0;
   // Metrics (test plan IV): time with Wi-Fi / MQTT up, sampled every loop
   uint64_t wifiUpMs = 0, mqttUpMs = 0, totalMs = 0;
   uint32_t lastLoopMs = millis(), lastMetricsMs = millis();
@@ -493,6 +543,7 @@ void cloudTask(void *) {
       // LittleFS buffer and the node backlogs keep the readings meanwhile.
       if (now - wifiDownSince > WIFI_REBOOT_MS) {
         Serial.println("[cloud] Wi-Fi down too long, rebooting");
+        markReboot(REBOOT_WIFI);
         Serial.flush();
         esp_restart();
       }
@@ -500,6 +551,16 @@ void cloudTask(void *) {
 
     bool cloudOk = wifiUp && mqtt.connected();
     { Lock l; g.cloudOk = cloudOk; }
+    // Wi-Fi associated but MQTT will not come back (seen 2026-12-07: wifi_pct 99.8,
+    // mqtt down for minutes until EN was pressed): reboot. Unsent snapshots are in LittleFS.
+    if (cloudOk || !wifiUp) mqttDownSince = 0;
+    else if (mqttDownSince == 0) mqttDownSince = now ? now : 1;
+    else if (now - mqttDownSince > MQTT_REBOOT_MS) {
+      Serial.println("[cloud] MQTT down too long with Wi-Fi up, rebooting");
+      markReboot(REBOOT_MQTT);
+      Serial.flush();
+      esp_restart();
+    }
 
     const uint32_t dt = now - lastLoopMs;
     lastLoopMs = now;
@@ -536,7 +597,21 @@ void cloudTask(void *) {
         if (ok) g.stats.published++;
         else g.stats.publishFailed++;
       }
-      if (!ok) bufferAppend(snap); // store-and-forward: keep it until the cloud is back
+      if (!ok) {
+        // Store-and-forward: keep it until the cloud is back. Stamp it with the sample
+        // time (NETPIE shadow "timestamp", ms) so the Feed stores it at the right time;
+        // without it all flushed records land at the reconnect time (C1: 245 s hole).
+        struct timeval tv;
+        gettimeofday(&tv, nullptr);
+        if (tv.tv_sec > 1600000000 && snap.endsWith("}")) {
+          char ts[40];
+          snprintf(ts, sizeof(ts), ",\"timestamp\":%llu}",
+                   (unsigned long long)tv.tv_sec * 1000ULL + tv.tv_usec / 1000);
+          snap.remove(snap.length() - 1);
+          snap += ts;
+        }
+        bufferAppend(snap);
+      }
     }
 
     // Alerts: only dequeue while online so nothing is lost during an outage
@@ -547,11 +622,41 @@ void cloudTask(void *) {
         snprintf(msg, sizeof(msg), "Gateway online (boot #%lu)", (unsigned long)g.stats.bootCount);
         deliverAlert("boot", msg);
       }
+      // A failed alert is kept and retried (B1 2026-12-07: the flame alert was raised but
+      // its one Discord POST failed and the alert was lost). Slot 0 = urgent (fire): retried
+      // every ALERT_RETRY_URGENT_MS and never waits behind a normal alert. Slot 1 = normal:
+      // retried every ALERT_RETRY_MS.
+      static AlertMsg pending[2];
+      static uint8_t pendingTries[2] = {0, 0};
+      static uint32_t pendingAtMs[2] = {0, 0};
+      static const uint32_t kRetryMs[2] = {ALERT_RETRY_URGENT_MS, ALERT_RETRY_MS};
+      static const uint8_t kRetries[2] = {ALERT_RETRIES_URGENT, ALERT_RETRIES};
       AlertMsg m;
-      if (xQueueReceive(qAlerts, &m, 0) == pdTRUE) {
-        deliverAlert(m.key, m.text);
+      bool busy = false;
+      if (pendingTries[0] > 0) {
+        busy = true;
+        if (now - pendingAtMs[0] >= kRetryMs[0]) {
+          pendingAtMs[0] = now;
+          if (deliverAlert(pending[0].key, pending[0].text) || ++pendingTries[0] > kRetries[0]) pendingTries[0] = 0;
+        }
+      } else if ((pendingTries[1] == 0 || (xQueuePeek(qAlerts, &m, 0) == pdTRUE && alertUrgent(m.key))) &&
+                 xQueueReceive(qAlerts, &m, 0) == pdTRUE) {
+        busy = true;
         if (mqtt.connected()) mqtt.publish(TOPIC_ALERT, m.text);
-      } else if (readingsConfigured()) {
+        if (!deliverAlert(m.key, m.text) && discordConfigured()) {
+          const int k = alertUrgent(m.key) ? 0 : 1;
+          pending[k] = m;
+          pendingTries[k] = 1;
+          pendingAtMs[k] = now;
+        }
+      } else if (pendingTries[1] > 0) {
+        busy = true;
+        if (now - pendingAtMs[1] >= kRetryMs[1]) {
+          pendingAtMs[1] = now;
+          if (deliverAlert(pending[1].key, pending[1].text) || ++pendingTries[1] > kRetries[1]) pendingTries[1] = 0;
+        }
+      }
+      if (!busy && readingsConfigured()) {
         static uint32_t lastReadingsMs = 0;
         if (lastReadingsMs == 0 || now - lastReadingsMs >= DISCORD_READINGS_MS) {
           lastReadingsMs = now ? now : 1;
