@@ -99,4 +99,13 @@
 #define BUFFER_FLUSH_PER_LOOP 20
 
 #define MAX_NODES 6
+// Nodes the gateway expects. They are listed from boot (offline until heard), so the
+// dashboard shows 1/2 when one is missing instead of only counting nodes heard since boot.
+#ifndef EXPECTED_NODES
+#define EXPECTED_NODES {"out-01", "out-02"}
+#endif
+// Software watchdog: cloud/node/web task silent this long = stuck, reboot the board.
+// Longer than the slowest blocking call (TLS connect, Discord post, OTA chunk).
+#define TASK_STALL_MS 90000UL
+#define WIFI_REBOOT_MS (3UL * 60 * 1000) // Wi-Fi not back after this long = reboot
 #define USE_OLED 1

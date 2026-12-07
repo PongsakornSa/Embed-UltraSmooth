@@ -554,6 +554,7 @@ void webHistoryRefresh() {
 void webDataTask(void *) {
   loadControlState(); // restore a latched E-stop before the fan is ever evaluated
   for (;;) {
+    taskHeartbeat(HB_WEBDATA);
     webCloudRefresh();
 #if GATEWAY_GAS_FAN_CONTROL
     updateGasFanOutput();
@@ -975,6 +976,7 @@ static void otaUploadChunk() {
   } else if (!authorized) {
     return;
   } else if (up.status == UPLOAD_FILE_WRITE) {
+    taskHeartbeat(HB_LOOP); // browser OTA holds the loop task for the whole upload
     if (Update.write(up.buf, up.currentSize) != up.currentSize) Update.printError(Serial);
   } else if (up.status == UPLOAD_FILE_END) {
     if (Update.end(true)) Serial.printf("[ota] web upload OK, %u bytes\n", up.totalSize);

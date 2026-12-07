@@ -6,12 +6,33 @@
 #include <LittleFS.h>
 #include <Preferences.h>
 #include <esp_task_wdt.h>
+#include <esp_timer.h>
 #include "app.h"
 
 Shared g;
 SemaphoreHandle_t gMutex, gTlsMutex;
 QueueHandle_t qEvents, qIsr, qPackets, qAlerts;
 TaskHandle_t hWindowTask;
+
+static volatile uint32_t heartbeatMs[HB_COUNT];
+static const char *const kHeartbeatName[HB_COUNT] = {"cloud", "node", "webdata", "loop"};
+
+void taskHeartbeat(HeartbeatId id) { heartbeatMs[id] = millis(); }
+
+// Runs every 1 s in the esp_timer task, not in loop(), so a stuck loop task is caught too.
+// A task stuck in a network call or after a supply dip used to leave the gateway frozen
+// until someone replugged it; now it reboots by itself.
+static void watchdogCheck(void *) {
+  const uint32_t now = millis();
+  for (int i = 0; i < HB_COUNT; i++) {
+    const uint32_t last = heartbeatMs[i];
+    if (last == 0 || now - last <= TASK_STALL_MS) continue; // 0 = task not started yet
+    Serial.printf("[wdt] task %s silent for %lu s, rebooting\n", kHeartbeatName[i],
+                  (unsigned long)((now - last) / 1000));
+    Serial.flush();
+    esp_restart();
+  }
+}
 
 void setup() {
   Serial.begin(115200);
@@ -64,6 +85,13 @@ void setup() {
                 PIN_FAN_RELAY, FAN_RELAY_ACTIVE_LOW ? "low" : "high",
                 GATEWAY_HW_ESTOP ? "web + GPIO25" : "web only");
 #endif
+  nodesRegisterExpected(); // before nodeTask: dashboard shows 1/2, not 1/1, when a node is missing
+  {
+    const esp_timer_create_args_t args = {.callback = watchdogCheck, .arg = nullptr,
+                                          .dispatch_method = ESP_TIMER_TASK, .name = "swdt"};
+    esp_timer_handle_t t;
+    if (esp_timer_create(&args, &t) == ESP_OK) esp_timer_start_periodic(t, 1000000); // 1 s
+  }
   pinMode(PIN_LIGHT_AO, INPUT); // LDR A0, sampled by the web server loop
   flameBegin(); // flame task (prio 4) + DO edge interrupt
   xTaskCreatePinnedToCore(nodeTask,    "node",    4096, nullptr, 3, nullptr, 1);
@@ -73,6 +101,7 @@ void setup() {
 }
 
 void loop() {
+  taskHeartbeat(HB_LOOP);
   webPoll();
   delay(5);
 }

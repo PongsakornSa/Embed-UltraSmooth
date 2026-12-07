@@ -151,6 +151,15 @@ const NodeState *primaryOutdoorNode();
 // Includes stale data so the web page can show its age. Call with gMutex held.
 const NodeState *mq135Node();
 const NodeState *soundNode(); // newest real node with a KY-037 reading (prefers SOUND_NODE_ID)
+void nodesRegisterExpected(); // setup(): list EXPECTED_NODES as offline until heard
+void nodesCheckOffline();     // Discord alert per silent node; call without gMutex
+
+// Software watchdog for tasks that block on network I/O (too long for the 10 s task WDT).
+// Each task calls taskHeartbeat() every loop; a 1 s esp_timer (its own task, so it runs
+// even when the Arduino loop is stuck) reboots the board when one has been silent for
+// TASK_STALL_MS.
+enum HeartbeatId : uint8_t { HB_CLOUD, HB_NODE, HB_WEBDATA, HB_LOOP, HB_COUNT };
+void taskHeartbeat(HeartbeatId id);
 
 // ------------------------------------------------------------------ modules
 void inputsBegin();      void inputTask(void *);

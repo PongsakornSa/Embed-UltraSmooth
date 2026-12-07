@@ -313,7 +313,7 @@ static String buildSnapshot() {
   for (int i = 0; i < g.nodeCount; i++) {
     const NodeState &n = g.nodes[i];
     uint32_t age = (millis() - n.lastSeenMs) / 1000;
-    if (age * 1000 < NODE_OFFLINE_MS) online++;
+    if (n.received && age * 1000 < NODE_OFFLINE_MS) online++; // expected but never heard = offline
     JsonObject o = nodes[n.id].to<JsonObject>();
     o["age_s"] = age;
     o["rx"] = n.received;
@@ -439,6 +439,8 @@ static void otaBegin() {
     fanSet(0);
 #endif
   });
+  // The upload blocks cloudTask for its whole length: keep the software watchdog fed.
+  ArduinoOTA.onProgress([](unsigned int, unsigned int) { taskHeartbeat(HB_CLOUD); });
   ArduinoOTA.onEnd([] { Serial.println("[ota] done, rebooting"); });
   ArduinoOTA.onError([](ota_error_t e) { Serial.printf("[ota] error %u\n", e); });
   ArduinoOTA.begin();
@@ -456,17 +458,23 @@ void cloudTask(void *) {
   configTzTime("ICT-7", "pool.ntp.org", "time.google.com");
 
   bool otaStarted = false, bootAlertSent = false;
-  uint32_t lastPublish = 0, lastMqttTry = 0, wifiLostSince = 0;
+  uint32_t lastPublish = 0, lastMqttTry = 0, wifiLostSince = 0, wifiDownSince = 0;
   // Metrics (test plan IV): time with Wi-Fi / MQTT up, sampled every loop
   uint64_t wifiUpMs = 0, mqttUpMs = 0, totalMs = 0;
   uint32_t lastLoopMs = millis(), lastMetricsMs = millis();
 
+  uint32_t lastOfflineCheck = 0;
   for (;;) {
     uint32_t now = millis();
+    taskHeartbeat(HB_CLOUD);
     bool wifiUp = WiFi.status() == WL_CONNECTED;
+#if GATEWAY_WEB_ONLY
+    if (now - lastOfflineCheck >= 5000) { lastOfflineCheck = now; nodesCheckOffline(); } // controlTask is not running
+#endif
 
     if (wifiUp) {
       wifiLostSince = 0;
+      wifiDownSince = 0;
       if (!otaStarted) { otaBegin(); otaStarted = true; Serial.printf("[cloud] Wi-Fi %s ch %d\n", WiFi.localIP().toString().c_str(), WiFi.channel()); }
       ArduinoOTA.handle();
       if (!mqtt.connected() && now - lastMqttTry > 5000) {
@@ -479,7 +487,15 @@ void cloudTask(void *) {
       }
     } else {
       if (wifiLostSince == 0) wifiLostSince = now;
+      if (wifiDownSince == 0) wifiDownSince = now ? now : 1;
       if (now - wifiLostSince > 60000) { WiFi.reconnect(); wifiLostSince = now; }
+      // Reconnect has not helped for 3 min (seen after a supply dip): reboot. The
+      // LittleFS buffer and the node backlogs keep the readings meanwhile.
+      if (now - wifiDownSince > WIFI_REBOOT_MS) {
+        Serial.println("[cloud] Wi-Fi down too long, rebooting");
+        Serial.flush();
+        esp_restart();
+      }
     }
 
     bool cloudOk = wifiUp && mqtt.connected();

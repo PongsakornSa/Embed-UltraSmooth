@@ -56,6 +56,36 @@ static NodeState *findOrAddNode(const char *id) {
   return n;
 }
 
+// Call once in setup(), before the tasks start.
+void nodesRegisterExpected() {
+  static const char *const kExpected[] = EXPECTED_NODES;
+  for (const char *id : kExpected) findOrAddNode(id);
+}
+
+// Raise a Discord alert for every node that has gone silent. A node never heard since
+// boot counts from boot. controlTask does this in the full build; the web-only build
+// calls this from cloudTask. Call with gMutex NOT held.
+void nodesCheckOffline() {
+  char ids[MAX_NODES][NODE_ID_LEN];
+  uint32_t silentS[MAX_NODES];
+  int count = 0;
+  {
+    Lock l;
+    const uint32_t now = millis();
+    for (int i = 0; i < g.nodeCount; i++) {
+      const NodeState &n = g.nodes[i];
+      if (now - n.lastSeenMs <= NODE_OFFLINE_MS) continue;
+      strncpy(ids[count], n.id, NODE_ID_LEN);
+      silentS[count++] = (now - n.lastSeenMs) / 1000;
+    }
+  }
+  for (int i = 0; i < count; i++) {
+    char key[16];
+    snprintf(key, sizeof(key), "off-%s", ids[i]);
+    raiseAlert(key, "Sensor node %s offline for %lu s", ids[i], (unsigned long)silentS[i]);
+  }
+}
+
 const NodeState *primaryOutdoorNode() {
   const NodeState *best = nullptr;
   for (int i = 0; i < g.nodeCount; i++) {
@@ -90,7 +120,9 @@ const NodeState *soundNode() {
 void nodeTask(void *) {
   RxPacket rx;
   for (;;) {
-    if (xQueueReceive(qPackets, &rx, portMAX_DELAY) != pdTRUE) continue;
+    taskHeartbeat(HB_NODE);
+    // 1 s timeout (not forever) so the heartbeat keeps beating when no node is sending
+    if (xQueueReceive(qPackets, &rx, pdMS_TO_TICKS(1000)) != pdTRUE) continue;
     SensorPacket &p = rx.pkt;
     if (p.type != MSG_SENSOR || p.version != PROTO_VERSION) continue;
     p.node_id[NODE_ID_LEN - 1] = '\0';
