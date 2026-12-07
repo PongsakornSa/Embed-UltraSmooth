@@ -1,4 +1,5 @@
 // config.h - Sensor node settings (pins, timing). No secrets here.
+// Maintainer: Tun (node firmware, out-01/out-02)
 #pragma once
 
 #ifndef NODE_ID
